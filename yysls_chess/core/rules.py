@@ -367,9 +367,9 @@ class Position:
         side = self.side
         enemy = 1 - side
         legal: list[tuple[int, int]] = []
-        for move in self._pseudo_moves(side):
+        for move in self.pseudo_moves(side):
             self.make(move)
-            if self.kings[side] >= 0 and not self._attacked(self.kings[side], enemy):
+            if self.kings[side] >= 0 and not self.is_attacked(self.kings[side], enemy):
                 legal.append(move)
             self.unmake()
         return legal
@@ -378,9 +378,9 @@ class Position:
         """是否存在合法着法；将死判定用，找到一步就返回。"""
         side = self.side
         enemy = 1 - side
-        for move in self._pseudo_moves(side):
+        for move in self.pseudo_moves(side):
             self.make(move)
-            allowed = self.kings[side] >= 0 and not self._attacked(self.kings[side], enemy)
+            allowed = self.kings[side] >= 0 and not self.is_attacked(self.kings[side], enemy)
             self.unmake()
             if allowed:
                 return True
@@ -396,10 +396,14 @@ class Position:
         king = self.kings[owner]
         if king < 0:
             return True
-        return self._attacked(king, 1 - owner)
+        return self.is_attacked(king, 1 - owner)
 
-    def _pseudo_moves(self, side: int) -> list[tuple[int, int]]:
-        """不考虑自将的走法；吃将的着法不生成，碰上即说明对方已无着可应。"""
+    def pseudo_moves(self, side: int) -> list[tuple[int, int]]:
+        """不考虑自将的走法；吃将的着法不生成，碰上即说明对方已无着可应。
+
+        搜索层需要「一步里同时拿到合法性与是否将军」，因此把它公开，让调用方
+        自己做一次 make/unmake，不必先 ``legal_moves`` 再重算。
+        """
         board = self.board
         moves: list[tuple[int, int]] = []
         append = moves.append
@@ -475,11 +479,11 @@ class Position:
                     append((sq, target))
         return moves
 
-    def _attacked(self, sq: int, by_side: int) -> bool:
+    def is_attacked(self, sq: int, by_side: int) -> bool:
         """``sq`` 是否被 ``by_side`` 攻击。
 
-        只用于将位安全判定，因此把将帅照面也算作受攻：同列且中间无子时，对方将帅
-        直接威胁到这个位置。
+        将帅照面也算受攻：同列且中间无子时，对方将帅直接威胁到这个位置。只用于
+        将位安全判定，因此不区分「这个位置本身是不是将位」。
         """
         board = self.board
         base = by_side << 3
