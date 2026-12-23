@@ -37,6 +37,12 @@ from .vision import (
 
 #: 轮询间隔：只在两次采样之间留出识别与点击开销。
 DEFAULT_INTERVAL = 0.35
+#: 未进棋局、断帧或识别重试时的空闲退避间隔。
+IDLE_INTERVAL = 1.0
+#: 连续认不出兵种的最大尝试次数，超过后停手避免无限 OCR 与写留证。
+MAX_UNKNOWN_RETRIES = 3
+#: 重同步时若变化格数达到该阈值，视为换局/重开，轮次复位为我方先手。
+RESYNC_RESET_DIFFS = 4
 #: 两次点击的间隔：第一下选中棋子，第二下才落到目标点。
 TAP_GAP = 0.35
 #: 落子后等盘面变化的时间。
@@ -111,6 +117,8 @@ class ChessPlayer:
         next_ready_timeout: float = NEXT_READY_TIMEOUT,
         on_round: Callable[[int], None] | None = None,
         interval: float = DEFAULT_INTERVAL,
+        idle_interval: float = IDLE_INTERVAL,
+        unknown_retries: int = MAX_UNKNOWN_RETRIES,
         tap_gap: float = TAP_GAP,
         settle_timeout: float = SETTLE_TIMEOUT,
         sleep: Callable[[float], None] = time.sleep,
@@ -146,6 +154,8 @@ class ChessPlayer:
         self._next_ready_timeout = next_ready_timeout
         self._on_round = on_round
         self._interval = interval
+        self._idle_interval = idle_interval
+        self._unknown_retries = max(1, int(unknown_retries))
         self._tap_gap = tap_gap
         self._settle_timeout = settle_timeout
         self._sleep = sleep
@@ -153,6 +163,9 @@ class ChessPlayer:
         self._last_fingerprint: str | None = None
         self._hint_hash: int | None = None
         self._rounds = 0
+        self._unknown_attempts = 0
+        self._unknown_reported = False
+        self._next_wait = interval
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -162,6 +175,9 @@ class ChessPlayer:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
+        self._unknown_attempts = 0
+        self._unknown_reported = False
+        self._next_wait = self._interval
         self._thread = threading.Thread(
             target=self._run, name="yysls-chess-player", daemon=True)
         self._thread.start()
@@ -186,12 +202,13 @@ class ChessPlayer:
     def _run(self) -> None:
         self._emit("scanning")
         while not self._stop.is_set():
+            self._next_wait = self._interval
             if self._paused():
                 self._emit("blocked")
                 return
             if not self._tick():
                 return
-            self._stop.wait(self._interval)
+            self._stop.wait(self._next_wait)
         self._emit("paused")
 
     # ─── 单步 ─────────────────────────────────────────
@@ -200,6 +217,7 @@ class ChessPlayer:
         """跑一轮采样与决策；返回 False 表示循环应当结束。"""
         frame = self._capture()
         if frame is None:
+            self._next_wait = self._idle_interval
             self._emit("capture_failed")
             return True
         if not self._present(frame, self._geometry):
@@ -207,6 +225,7 @@ class ChessPlayer:
                 # 已经开局后棋盘消失：吃将收局后的胜负面板、或对局被关掉。
                 done = self._finish_round(frame, "finished")
                 return True if done is None else done
+            self._next_wait = self._idle_interval
             self._emit("not_in_game")
             return True
         try:
@@ -244,10 +263,18 @@ class ChessPlayer:
             row, col = divmod(index, 9)
             kind = self._glyphs.read_kind(frame, row, col, color)
             if kind is None:
-                self._emit("unknown_piece")
-                self._report_failure(frame, f"交点({row},{col}) 认不出兵种")
+                self._unknown_attempts += 1
+                if not self._unknown_reported:
+                    self._report_failure(frame, f"交点({row},{col}) 认不出兵种")
+                    self._unknown_reported = True
+                if self._unknown_attempts >= self._unknown_retries:
+                    self._emit("unknown_piece")
+                    return False
+                self._next_wait = self._idle_interval
                 return True
             kinds[index] = kind
+        self._unknown_attempts = 0
+        self._unknown_reported = False
         try:
             # 重读兵种时保留原来的轮次：静止的盘面本身看不出该谁走。
             side = self._position.side if self._position is not None else self._our_side
@@ -267,13 +294,15 @@ class ChessPlayer:
         if position is None:
             return self._bootstrap(frame, reading)
 
-        changed, record = self._diff_move(reading, position)
+        changed, record, diff_count = self._diff_move_detail(reading, position)
         if not changed:
             return self._decide(frame, reading)
 
         if record is None:
             # 变化解释不通：整盘重读兵种，避免带着错误局面继续走。
-            # 不清空 _position：重读要沿用它的轮次，静止盘面本身看不出该谁走。
+            # 大幅变动（如换局/重开）时复位轮次到我方，避免永久卡在等待对方。
+            if diff_count >= RESYNC_RESET_DIFFS:
+                self._position = None
             self._emit("resync")
             return self._bootstrap(frame, reading)
 
@@ -343,6 +372,8 @@ class ChessPlayer:
         self._position = None
         self._last_fingerprint = None
         self._hint_hash = None
+        self._unknown_attempts = 0
+        self._unknown_reported = False
         if self._on_round is not None:
             self._on_round(self._rounds)
         return None
@@ -386,29 +417,36 @@ class ChessPlayer:
     def _diff_move(
         self, reading: BoardReading, position: Position
     ) -> tuple[bool, MoveRecord | None]:
-        """把识别结果与跟踪局面比对，推导出唯一可能的单子位移。"""
+        changed, record, _ = self._diff_move_detail(reading, position)
+        return changed, record
+
+    def _diff_move_detail(
+        self, reading: BoardReading, position: Position
+    ) -> tuple[bool, MoveRecord | None, int]:
+        """把识别结果与跟踪局面比对，推导出唯一可能的单子位移与差异格数。"""
         expected = tuple(
             COLOR_EMPTY if not piece else color_of_piece(piece)
             for piece in position.board
         )
         diffs = [index for index in range(SQUARES) if reading.cells[index] != expected[index]]
+        diff_count = len(diffs)
         if not diffs:
-            return False, None
-        if len(diffs) != 2:
-            return True, None
+            return False, None, 0
+        if diff_count != 2:
+            return True, None, diff_count
         emptied = [index for index in diffs if reading.cells[index] == COLOR_EMPTY]
         filled = [index for index in diffs if reading.cells[index] != COLOR_EMPTY]
         if len(emptied) != 1 or len(filled) != 1:
-            return True, None
+            return True, None, diff_count
         source, target = emptied[0], filled[0]
         piece = position.board[source]
         if not piece:
-            return True, None
+            return True, None, diff_count
         if expected[target] not in (COLOR_EMPTY, _opposite(color_of_piece(piece))):
             # 目标格原先只能是自己人之外的空点或对方棋子
-            return True, None
+            return True, None, diff_count
         return True, MoveRecord(
-            (source // 9, source % 9), (target // 9, target % 9), piece)
+            (source // 9, source % 9), (target // 9, target % 9), piece), diff_count
 
     def _decide(self, frame: np.ndarray, reading: BoardReading) -> bool:
         position = self._position

@@ -396,3 +396,50 @@ def test_external_engine_mode_plays_the_engine_move() -> None:
         engine.close()
     assert "fallback" in states
     assert game.moves == [(5 * 9 + 0, 8 * 9 + 0)]
+
+
+def test_unknown_piece_stops_after_retry_limit_with_single_failure_frame() -> None:
+    """兵种连续认不出达到上限时必须停手，且只写一次留证图，避免无限 OCR 与刷盘。"""
+
+    class AlwaysUnknownGlyphs:
+        def read_kind(self, frame, row, col, color):
+            return None
+
+    game = FakeGame(Position.from_fen(MATE_IN_ONE_FEN))
+    states: list[str] = []
+    failure_frames: list[str] = []
+    player = ChessPlayer(
+        capture=lambda: FRAME,
+        tap=game.tap,
+        glyphs=AlwaysUnknownGlyphs(),
+        read=lambda frame, geometry: game.reading(),
+        present=lambda frame, geometry: True,
+        on_state=states.append,
+        on_failure_frame=lambda _frame, note: failure_frames.append(note),
+        unknown_retries=3,
+        sleep=lambda seconds: None,
+    )
+    assert player._tick() is True
+    assert player._tick() is True
+    assert "unknown_piece" not in states
+    assert player._tick() is False
+    assert states[-1] == "unknown_piece"
+    assert len(failure_frames) == 1
+
+
+def test_large_resync_while_waiting_opponent_resets_side_to_our_turn() -> None:
+    """在等待对方时发生大面积盘面重同步（>=4 格变动），应复位为我方先手。"""
+    game, player, states, _moves, _solutions = _build(
+        Position.from_fen(MATE_IN_TWO_FEN))
+    assert player._tick() is True            # 我方落子
+    assert player._tick() is True            # settling
+    assert player._tick() is True            # waiting_opponent (side == 1)
+    assert player.position is not None
+    assert player.position.side == 1
+
+    # 换一盘完全不同的残局（>= 4 格差异）
+    game.position = Position.from_fen(MATE_IN_ONE_FEN)
+    assert player._tick() is True            # settling
+    assert player._tick() is True            # resync + 复位为红方先手并直接求解落子
+    assert "resync" in states
+    assert len(game.taps) == 4               # 再次落子，未卡死在 waiting_opponent

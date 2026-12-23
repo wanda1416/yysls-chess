@@ -1117,7 +1117,7 @@ class ChessTab(QWidget):
         if not self._alive or generation != self._generation:
             return
         if key in {"paused", "place_failed", "blocked", "finished", "won", "lost",
-                   "limit_reached", "next_timeout"}:
+                   "limit_reached", "next_timeout", "unknown_piece"}:
             self._player = None
             self._paused = False
             self._set_running(False)
