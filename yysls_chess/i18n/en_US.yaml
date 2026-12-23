@@ -1,0 +1,6 @@
+yysls_chess:
+  "残局助手": "Endgame assistant"
+  "目标：未连接安卓设备": "Target: no Android device connected"
+  "目标：{name}": "Target: {name}"
+  "目标：{name}（残局助手仅支持安卓设备）": "Target: {name} (the endgame assistant supports Android devices only)"
+  "尚未接入求解引擎：盘面识别与杀棋搜索将在后续提交接入": "Solver not wired up yet: board recognition and mate search land in follow-up commits"

@@ -1,0 +1,12 @@
+#: 本仓库只是 lvjiang 的外置插件源码，不发布为 Python 包，配置文件只承接工具链。
+
+[tool.ruff]
+# 与 lvjiang 主仓库保持同一套规则，插件搬回主仓库插件目录时不用改代码。
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

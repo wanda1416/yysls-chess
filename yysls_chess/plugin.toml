@@ -1,0 +1,22 @@
+schema_version = 2
+id = "yysls_chess"
+name = "残局助手"
+summary = "燕云十六声象棋残局：识别盘面、求解杀棋并自动落子"
+version = "0.1.0"
+plugin_api = 2
+min_host_version = "0.16.0"
+tier = "public"
+required_features = []
+abi = "py3-none-any"
+requires = []
+environments = ["desktop"]
+i18n_dir = "i18n"
+
+[ui]
+theme_stylesheets = [".ui.chess_tab:chess_stylesheet"]
+
+[[ui.right_tabs]]
+id = "yysls_chess.tab"
+label = "残局助手"
+order = 46
+builder = ".ui.chess_tab:ChessTab"
