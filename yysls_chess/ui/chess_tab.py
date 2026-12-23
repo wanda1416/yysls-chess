@@ -702,14 +702,14 @@ class ChessTab(QWidget):
         board_layout.addWidget(self.board_view, 1)
         body.addWidget(board_card, 1)
 
-        # 右栏：固定宽侧栏（建议着法 + 运行设置）
+        # 右栏：固定宽侧栏（运行设置在上，建议着法在下占满剩余高度）
         side_panel = QWidget()
         side_panel.setFixedWidth(304)
         side_layout = QVBoxLayout(side_panel)
         side_layout.setContentsMargins(0, 0, 0, 0)
         side_layout.setSpacing(8)
 
-        # 卡 1：建议着法与连杀主变
+        # 建议着法卡：占满侧栏剩余高度，运行设置卡固定排在它上面。
         solution_card = QFrame()
         solution_card.setProperty("surface", "card")
         sol_layout = QVBoxLayout(solution_card)
@@ -756,7 +756,7 @@ class ChessTab(QWidget):
         sol_layout.addWidget(self.line_list, 1)
         side_layout.addWidget(solution_card, 1)
 
-        # 卡 2：运行设置
+        # 运行设置卡：插到侧栏顶部，免得窗口一矮就被挤到看不见的底部。
         settings_card = QFrame()
         settings_card.setProperty("surface", "card")
         settings_layout = QVBoxLayout(settings_card)
@@ -838,7 +838,7 @@ class ChessTab(QWidget):
         settings_layout.addWidget(self.engine_summary_row)
         self._refresh_engine_summary()
 
-        side_layout.addWidget(settings_card)
+        side_layout.insertWidget(0, settings_card)
         body.addWidget(side_panel)
         root.addLayout(body, 1)
 
