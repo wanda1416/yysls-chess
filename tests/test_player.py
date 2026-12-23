@@ -236,3 +236,35 @@ def test_board_gone_after_start_finishes_the_game() -> None:
     visible["value"] = False
     assert player._tick() is False
     assert "finished" in states
+
+
+def test_external_engine_mode_plays_the_engine_move() -> None:
+    """外部引擎模式：内置求解让位，直接走引擎给的一手。"""
+    import sys
+    from pathlib import Path
+
+    from yysls_chess.core.ucci import UcciEngine, engine_fallback
+
+    fixture = Path(__file__).resolve().parent / "fixtures" / "fake_ucci_engine.py"
+    # a4a1：红车(5,0) 沿直线退到 (8,0)，在这个局面里是合法着法
+    engine = UcciEngine(sys.executable, args=[str(fixture), "a4a1"], timeout=10.0)
+    game = FakeGame(Position.from_fen("4k4/3P1P3/9/9/9/R8/9/9/9/3K5 r"))
+    states: list[str] = []
+    player = ChessPlayer(
+        capture=lambda: FRAME,
+        tap=game.tap,
+        glyphs=FakeGlyphs(game),
+        read=lambda frame, geometry: game.reading(),
+        present=lambda frame, geometry: True,
+        solve=lambda position, **kwargs: None,
+        fallback=engine_fallback(engine, movetime_ms=50),
+        on_state=states.append,
+        settle_timeout=0.0,
+        sleep=lambda seconds: None,
+    )
+    try:
+        assert player._tick() is True
+    finally:
+        engine.close()
+    assert "fallback" in states
+    assert game.moves == [(5 * 9 + 0, 8 * 9 + 0)]

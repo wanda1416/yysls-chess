@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
 import cv2
 from loguru import logger
@@ -15,18 +16,21 @@ from lvjiang.ui.widgets.button_styles import (
     fit_button_width,
 )
 from lvjiang.ui.widgets.theme import ThemeTokens, current_tokens, get_theme_manager
-from PyQt6.QtCore import QObject, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, QRectF, QSettings, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
     QButtonGroup,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
+from ..core.eval import best_move
 from ..core.player import ChessPlayer, MoveRecord, build_glyph_reader
 from ..core.rules import (
     ADVISOR,
@@ -42,7 +46,8 @@ from ..core.rules import (
     piece_kind,
     piece_side,
 )
-from ..core.search import MateSolution
+from ..core.search import MateSolution, solve_mate
+from ..core.ucci import UcciEngine, engine_fallback
 from ..core.vision import COLOR_BLACK, COLOR_RED, BoardReading
 
 #: 棋子字形不跟主题走：红黑双方的字本身就是棋盘信息。
@@ -292,6 +297,7 @@ class ChessTab(QWidget):
         self._solution: MateSolution | None = None
         self._last_move: tuple[int, int] | None = None
         self._reading: BoardReading | None = None
+        self._engine: UcciEngine | None = None
         self._run_gate = threading.Event()
         self._unsubscribe = None
         self._theme_connected = False
@@ -361,6 +367,37 @@ class ChessTab(QWidget):
         options.addWidget(self.auto_button)
         options.addStretch(1)
         ctrl.addLayout(options)
+
+        engine_row = QHBoxLayout()
+        engine_row.setSpacing(6)
+        self.builtin_button = QPushButton(tr("内置求解"))
+        self.builtin_button.setCheckable(True)
+        self.builtin_button.setChecked(True)
+        self.external_button = QPushButton(tr("外部引擎"))
+        self.external_button.setCheckable(True)
+        self._engine_group = QButtonGroup(self)
+        self._engine_group.setExclusive(True)
+        self._engine_group.addButton(self.builtin_button)
+        self._engine_group.addButton(self.external_button)
+        self._engine_group.buttonToggled.connect(self._sync_engine_buttons)
+        fit_button_width(self.builtin_button, self.external_button)
+        engine_row.addWidget(self.builtin_button)
+        engine_row.addWidget(self.external_button)
+        self.engine_path = QLineEdit(self._load_engine_path())
+        self.engine_path.setPlaceholderText(tr("选择引擎可执行文件…"))
+        engine_row.addWidget(self.engine_path, 1)
+        self.browse_button = QPushButton(tr("浏览…"))
+        self.browse_button.clicked.connect(self._browse_engine)
+        engine_row.addWidget(self.browse_button)
+        ctrl.addLayout(engine_row)
+
+        self.engine_hint = QLabel(
+            tr("引擎由你自行下载并自负其责，插件只按 UCCI 协议调用，不打包也不分发引擎"))
+        self.engine_hint.setWordWrap(True)
+        self.engine_hint.setProperty("tone", "muted")
+        self.engine_hint.setVisible(False)
+        ctrl.addWidget(self.engine_hint)
+        self._sync_engine_buttons()
         root.addWidget(control)
 
         board_card = QFrame()
@@ -489,6 +526,36 @@ class ChessTab(QWidget):
             variant="action" if self.auto_button.isChecked() else "neutral")
         self._auto = self.auto_button.isChecked()
 
+    def _sync_engine_buttons(self, *_args) -> None:
+        external = self.external_button.isChecked()
+        apply_compact_button_style(
+            self.builtin_button,
+            variant="action" if not external else "neutral")
+        apply_compact_button_style(
+            self.external_button,
+            variant="action" if external else "neutral")
+        self.engine_path.setEnabled(external)
+        self.browse_button.setEnabled(external)
+        self.engine_hint.setVisible(external)
+
+    def _browse_engine(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self, tr("选择引擎可执行文件"), str(Path.home()),
+            tr("可执行文件 (*.exe);;所有文件 (*)"))
+        if path:
+            self.engine_path.setText(path)
+            self._save_engine_path(path)
+
+    def _settings(self) -> QSettings:
+        return QSettings("lvjiang", "yysls_chess")
+
+    def _load_engine_path(self) -> str:
+        return str(self._settings().value("engine_path", "") or "")
+
+    def _save_engine_path(self, path: str) -> None:
+        settings = self._settings()
+        settings.setValue("engine_path", path)
+
     def _prepare_target(self):
         target = self._host._active_execution_target()
         if target is None or not target.ready:
@@ -510,6 +577,23 @@ class ChessTab(QWidget):
         if target is None:
             return
         snapshot = target.snapshot()
+        engine: UcciEngine | None = None
+        if self.external_button.isChecked():
+            path = self.engine_path.text().strip()
+            if not path or not Path(path).is_file():
+                self._show_notice(tr("请先选择引擎可执行文件"), tone="warning")
+                return
+            self._save_engine_path(path)
+            engine = UcciEngine(path)
+            try:
+                engine.start()
+            except Exception as error:  # noqa: BLE001 - 启动失败要留在界面上
+                self._show_notice(
+                    tr("引擎启动失败：{error}").format(error=error), tone="danger")
+                return
+        self._engine = engine
+        solver = solve_mate if engine is None else (lambda position, **kwargs: None)
+        fallback = best_move if engine is None else engine_fallback(engine)
         self._generation += 1
         generation = self._generation
         self._auto = self.auto_button.isChecked()
@@ -519,6 +603,8 @@ class ChessTab(QWidget):
                 x, y, "yysls_chess", random_offset=True),
             glyphs=build_glyph_reader(self._ensure_ocr()),
             place_moves=self._auto,
+            solve=solver,
+            fallback=fallback,
             should_pause=self._run_gate.is_set,
             on_state=lambda key: self._signals.state.emit(generation, key),
             on_board=lambda reading: self._signals.board.emit(generation, reading),
@@ -570,11 +656,17 @@ class ChessTab(QWidget):
 
     def _stop_player(self) -> None:
         player, self._player = self._player, None
+        engine, self._engine = self._engine, None
         self._generation += 1
         self._target_id = ""
         self._run_gate.clear()
         if player is not None:
             player.stop(timeout=1.0)
+        if engine is not None:
+            try:
+                engine.close()
+            except Exception:
+                logger.opt(exception=True).warning("[yysls_chess] 关闭引擎失败")
         self._set_running(False)
 
     # ─── 回调（主线程）────────────────────────────────
@@ -702,6 +794,10 @@ class ChessTab(QWidget):
         self.end_button.setEnabled(self._running or self._paused)
         self.hint_button.setEnabled(idle)
         self.auto_button.setEnabled(idle)
+        self.builtin_button.setEnabled(idle)
+        self.external_button.setEnabled(idle)
+        self.engine_path.setEnabled(idle and self.external_button.isChecked())
+        self.browse_button.setEnabled(idle and self.external_button.isChecked())
         apply_execution_button_style(
             self.start_button, "run" if idle else "disabled")
         apply_execution_button_style(
@@ -731,6 +827,9 @@ class ChessTab(QWidget):
         black = sum(1 for piece in self._board if piece and piece_side(piece) == BLACK)
         parts = [
             tr("模式：{mode}").format(mode=tr("自动落子") if self._auto else tr("只提示")),
+            tr("求解器：{name}").format(
+                name=tr("外部引擎") if self.external_button.isChecked()
+                else tr("内置求解")),
             tr("盘面：红 {red} 子 / 黑 {black} 子").format(red=red, black=black),
         ]
         if self._reading is not None:
