@@ -205,10 +205,14 @@ def test_hint_mode_never_taps_and_solves_once() -> None:
     assert "hint_ready" in states
 
 
-def test_no_mate_stops_the_loop() -> None:
-    _game, player, states, _moves, _solutions = _build(Position.from_fen(NO_MATE_FEN))
-    assert player._tick() is False
-    assert "no_mate" in states
+def test_no_mate_falls_back_to_best_move() -> None:
+    """没有将死时不再停手：按子力给出一手，照常落子。"""
+    game, player, states, _moves, solutions = _build(Position.from_fen(NO_MATE_FEN))
+    assert player._tick() is True
+    assert "fallback" in states
+    assert "no_mate" not in states
+    assert len(game.taps) == 2
+    assert solutions == []
 
 
 def test_board_gone_after_start_finishes_the_game() -> None:

@@ -157,6 +157,7 @@ def _badge_meta(key: str) -> tuple[str, str]:
         "blocked": (tr("已自动暂停"), "warning"),
         "not_in_game": (tr("未进入棋局"), "warning"),
         "no_mate": (tr("未找到将死"), "warning"),
+        "fallback": (tr("按子力走"), "info"),
         "unknown_piece": (tr("兵种认不出"), "warning"),
         "place_failed": (tr("落子失败"), "warning"),
         "capture_failed": (tr("截图失败"), "danger"),
@@ -170,6 +171,7 @@ def _status_message(key: str) -> str:
         "blocked": tr("任务运行中，已自动暂停"),
         "not_in_game": tr("未识别到棋盘：请先进入棋局"),
         "no_mate": tr("没有搜到将死：可以换个思路，或在不换线的情况下继续走"),
+        "fallback": tr("没有将死：先按子力与位置走，优先吃子、不白送"),
         "unknown_piece": tr("有棋子的兵种认不出：请让棋盘完整可见后重试"),
         "place_failed": tr("落子没有生效：已停手，请人工确认盘面"),
         "capture_failed": tr("截图失败：请确认设备已连接且游戏在前台"),
@@ -269,6 +271,7 @@ class _ChessSignals(QObject):
     position = pyqtSignal(int, object)
     move = pyqtSignal(int, object)
     solution = pyqtSignal(int, object)
+    fallback = pyqtSignal(int, object, int)
     error = pyqtSignal(int, object)
 
 
@@ -300,6 +303,7 @@ class ChessTab(QWidget):
         self._signals.position.connect(self._on_position)
         self._signals.move.connect(self._on_move)
         self._signals.solution.connect(self._on_solution)
+        self._signals.fallback.connect(self._on_fallback)
         self._signals.error.connect(self._on_error)
 
         root = QVBoxLayout(self)
@@ -521,6 +525,8 @@ class ChessTab(QWidget):
             on_position=lambda board: self._signals.position.emit(generation, board),
             on_move=lambda record: self._signals.move.emit(generation, record),
             on_solution=lambda solution: self._signals.solution.emit(generation, solution),
+            on_fallback=lambda move, score: self._signals.fallback.emit(
+                generation, move, score),
             on_error=lambda error: self._signals.error.emit(generation, error),
             on_failure_frame=self._save_failure_frame,
         )
@@ -622,6 +628,23 @@ class ChessTab(QWidget):
             return
         self._solution = solution
         self.line_label.setText(self._format_solution(solution))
+
+    def _on_fallback(self, generation: int, move: object, score: int) -> None:
+        """没有将死时给出的按子力着法。"""
+        if not self._alive or generation != self._generation:
+            return
+        if not isinstance(move, tuple) or len(move) != 2:
+            return
+        self._solution = None
+        self.line_label.setText(tr("按子力走：{move}（评估 {score}）").format(
+            move=self._format_move(move), score=score))
+
+    def _format_move(self, move: tuple[int, int]) -> str:
+        piece = self._board[move[0]] if 0 <= move[0] < len(self._board) else 0
+        glyph = glyph_of(piece) if piece else tr("空")
+        source_row, source_col = divmod(move[0], _LINES)
+        target_row, target_col = divmod(move[1], _LINES)
+        return f"{glyph} {source_row + 1},{source_col + 1} → {target_row + 1},{target_col + 1}"
 
     def _on_error(self, generation: int, error: object) -> None:
         if not self._alive or generation != self._generation:

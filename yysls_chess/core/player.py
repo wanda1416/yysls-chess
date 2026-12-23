@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .eval import best_move
 from .rules import KING, RED, SQUARES, Position, piece_kind, piece_side
 from .search import MateSolution, solve_mate
 from .vision import (
@@ -75,10 +76,14 @@ class ChessPlayer:
         solve: Callable[..., MateSolution | None] = solve_mate,
         solve_plies: int = SOLVE_MAX_PLIES,
         solve_budget: float = SOLVE_TIME_BUDGET,
+        fallback: Callable[..., tuple[tuple[int, int], int] | None] = best_move,
+        eval_depth: int = 3,
+        eval_budget: float = 1.5,
         on_state: Callable[[str], None] | None = None,
         on_board: Callable[[BoardReading], None] | None = None,
         on_move: Callable[[MoveRecord], None] | None = None,
         on_solution: Callable[[MateSolution], None] | None = None,
+        on_fallback: Callable[[tuple[int, int], int], None] | None = None,
         on_position: Callable[[tuple[int, ...]], None] | None = None,
         place_moves: bool = True,
         on_error: Callable[[Exception], None] | None = None,
@@ -99,10 +104,14 @@ class ChessPlayer:
         self._solve = solve
         self._solve_plies = solve_plies
         self._solve_budget = solve_budget
+        self._fallback = fallback
+        self._eval_depth = eval_depth
+        self._eval_budget = eval_budget
         self._on_state = on_state
         self._on_board = on_board
         self._on_move = on_move
         self._on_solution = on_solution
+        self._on_fallback = on_fallback
         self._on_position = on_position
         self._place_moves = place_moves
         self._on_error = on_error
@@ -322,16 +331,33 @@ class ChessPlayer:
         """只提示模式：解一次就停，把解法交给界面，等盘面变化后再解。"""
         if self._hint_hash == position.hash:
             return True
+        self._hint_hash = position.hash
         solution = self._solve_position()
-        if solution is None:
-            self._hint_hash = position.hash
+        if solution is not None and solution.line:
+            if self._on_solution is not None:
+                self._on_solution(solution)
+            self._emit("hint_ready")
+            return True
+        plan = self._plan_fallback()
+        if plan is None:
             self._emit("no_mate")
             return True
-        self._hint_hash = position.hash
-        if self._on_solution is not None:
-            self._on_solution(solution)
-        self._emit("hint_ready")
+        move, score = plan
+        if self._on_fallback is not None:
+            self._on_fallback(move, score)
+        self._emit("fallback")
         return True
+
+    def _plan_fallback(self) -> tuple[tuple[int, int], int] | None:
+        """没有将死时的兜底：按子力与位置给出最好的一手。"""
+        if self._position is None:
+            return None
+        try:
+            return self._fallback(self._position.copy(), depth=self._eval_depth,
+                                  time_budget=self._eval_budget)
+        except Exception as error:  # noqa: BLE001
+            self._error(error)
+            return None
 
     def _solve_position(self) -> MateSolution | None:
         self._emit("solving")
@@ -367,16 +393,19 @@ class ChessPlayer:
 
     def _solve_and_place(self, frame: np.ndarray, reading: BoardReading) -> bool:
         solution = self._solve_position()
-        if solution is None:
+        if solution is not None and solution.line:
+            if self._on_solution is not None:
+                self._on_solution(solution)
+            return self._place(frame, reading, solution.line[0], solution)
+        plan = self._plan_fallback()
+        if plan is None:
             self._emit("no_mate")
             return False
-        if not solution.line:
-            self._error(RuntimeError("求解结果缺少主变"))
-            self._emit("paused")
-            return False
-        if self._on_solution is not None:
-            self._on_solution(solution)
-        return self._place(frame, reading, solution.line[0], solution)
+        move, score = plan
+        self._emit("fallback")
+        if self._on_fallback is not None:
+            self._on_fallback(move, score)
+        return self._place(frame, reading, move, None)
 
     def _place(self, frame: np.ndarray, reading: BoardReading, move: tuple[int, int],
                solution: MateSolution | None) -> bool:
