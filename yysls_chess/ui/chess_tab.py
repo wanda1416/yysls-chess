@@ -9,6 +9,7 @@ import cv2
 from loguru import logger
 from lvjiang.constants import PROJECT_ROOT
 from lvjiang.core.ocr.engine import OCREngine
+from lvjiang.core.paths import data_directory
 from lvjiang.i18n import tr
 from lvjiang.ui.widgets.button_styles import (
     apply_compact_button_style,
@@ -16,7 +17,7 @@ from lvjiang.ui.widgets.button_styles import (
     fit_button_width,
 )
 from lvjiang.ui.widgets.theme import ThemeTokens, current_tokens, get_theme_manager
-from PyQt6.QtCore import QObject, QRectF, QSettings, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -47,6 +48,7 @@ from ..core.rules import (
     piece_side,
 )
 from ..core.search import MateSolution, solve_mate
+from ..core.settings import load_settings, save_settings, settings_file
 from ..core.ucci import UcciEngine, engine_fallback
 from ..core.vision import COLOR_BLACK, COLOR_RED, BoardReading
 
@@ -546,15 +548,21 @@ class ChessTab(QWidget):
             self.engine_path.setText(path)
             self._save_engine_path(path)
 
-    def _settings(self) -> QSettings:
-        return QSettings("lvjiang", "yysls_chess")
+    def _settings_path(self) -> Path:
+        return settings_file(data_directory())
 
     def _load_engine_path(self) -> str:
-        return str(self._settings().value("engine_path", "") or "")
+        data = load_settings(self._settings_path())
+        return str(data.get("engine_path", "") or "")
 
     def _save_engine_path(self, path: str) -> None:
-        settings = self._settings()
-        settings.setValue("engine_path", path)
+        target = self._settings_path()
+        data = load_settings(target)
+        data["engine_path"] = path
+        try:
+            save_settings(target, data)
+        except OSError:
+            logger.opt(exception=True).warning("[yysls_chess] 保存引擎路径失败")
 
     def _prepare_target(self):
         target = self._host._active_execution_target()
