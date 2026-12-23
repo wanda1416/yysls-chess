@@ -61,6 +61,10 @@ _BLACK_GLYPHS = {KING: "将", ADVISOR: "士", ELEPHANT: "象",
                  HORSE: "马", CHARIOT: "车", CANNON: "炮", PAWN: "卒"}
 _LINES = 9
 _RANKS = 10
+#: 棋子半径占格距的比例；末手高亮圈在此基础上放大 15%。
+_PIECE_RATIO = 0.40
+#: 边缘额外留白（抗锯齿描边不能被视图边界切到）。
+_EDGE_PAD = 3.0
 #: 外部引擎的下载与配置说明；指向本仓库文档目录。
 _ENGINE_DOC_URL = "https://github.com/wanda1416/yysls-chess/blob/main/docs/engine.md"
 
@@ -229,13 +233,21 @@ class BoardView(QWidget):
         self.update()
 
     def _layout(self) -> tuple[float, float, float]:
-        """返回（左边距, 上边距, 格距）：格子取正方形，整盘居中。"""
-        margin = 16.0
-        avail_w = max(40.0, self.width() - margin * 2)
-        avail_h = max(40.0, self.height() - margin * 2)
-        step = min(avail_w / (_LINES - 1), avail_h / (_RANKS - 1))
-        left = (self.width() - step * (_LINES - 1)) / 2
-        top = (self.height() - step * (_RANKS - 1)) / 2
+        """返回（左边距, 上边距, 格距）：格子取正方形，整盘居中。
+
+        边缘棋子有一半在格线之外，所以留白必须按棋子半径算，否则最后一行的棋子会
+        被视图裁掉半截：先按固定留白估一版格距，再用「棋子半径 + 抗锯齿余量」迭代
+        收缩，保证最外圈棋子（含末手高亮圈）完整落在视图内。
+        """
+        width, height = float(self.width()), float(self.height())
+        step = min(max(4.0, (width - 24) / (_LINES - 1)),
+                   max(4.0, (height - 24) / (_RANKS - 1)))
+        for _ in range(3):
+            margin = step * (_PIECE_RATIO * 1.15) + _EDGE_PAD
+            step = min(max(4.0, (width - margin * 2) / (_LINES - 1)),
+                       max(4.0, (height - margin * 2) / (_RANKS - 1)))
+        left = (width - step * (_LINES - 1)) / 2
+        top = (height - step * (_RANKS - 1)) / 2
         return left, top, step
 
     def paintEvent(self, event):  # noqa: N802 - Qt API
@@ -273,7 +285,7 @@ class BoardView(QWidget):
                 int(left + step * 5), int(top + step * top_row),
                 int(left + step * 3), int(top + step * bottom_row))
 
-        radius = step * 0.40
+        radius = step * _PIECE_RATIO
         font = QFont(painter.font())
         font.setPixelSize(max(7, int(radius * 1.25)))
         font.setBold(True)
