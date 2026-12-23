@@ -382,6 +382,8 @@ class ChessTab(QWidget):
         self.builtin_button.setChecked(True)
         self.external_button = QPushButton(tr("外部引擎"))
         self.external_button.setCheckable(True)
+        self.external_button.setToolTip(
+            tr("引擎由你自行下载并自负其责，插件只按 UCCI 协议调用，不打包也不分发引擎"))
         self._engine_group = QButtonGroup(self)
         self._engine_group.setExclusive(True)
         self._engine_group.addButton(self.builtin_button)
@@ -425,12 +427,6 @@ class ChessTab(QWidget):
         path_row.addWidget(self.browse_button)
         ctrl.addLayout(path_row)
 
-        self.engine_hint = QLabel(
-            tr("引擎由你自行下载并自负其责，插件只按 UCCI 协议调用，不打包也不分发引擎"))
-        self.engine_hint.setWordWrap(True)
-        self.engine_hint.setProperty("tone", "muted")
-        self.engine_hint.setVisible(False)
-        ctrl.addWidget(self.engine_hint)
         saved = load_settings(self._settings_path())
         if saved.get("engine_mode"):
             self.external_button.setChecked(True)
@@ -576,7 +572,6 @@ class ChessTab(QWidget):
         fit_button_width(self.builtin_button, self.external_button, minimum=86)
         self.engine_path.setEnabled(external)
         self.browse_button.setEnabled(external)
-        self.engine_hint.setVisible(external)
         self.think_spin.setEnabled(True)
         self._update_setting("engine_mode", external)
 
