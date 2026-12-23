@@ -1,18 +1,13 @@
-"""插件本地设置：存成 JSON 落在宿主的 session 目录，按域分目录。
+"""插件本地设置：存成 JSON，位置由宿主的 ``plugin_config_path`` 决定。
 
-位置遵循宿主约定 ``config/session/<插件 id>/settings.json``，与 ``yysls/``、``flow/``
-等现有域目录并列；不使用 ``QSettings``——它在 Windows 上默认写注册表，设置既不在
-项目里也无法查看与备份。
+宿主的统一约定是 ``config/session/<插件 id>/``（``plugin_data_dir``），读写都通过
+该入口，不自己拼路径；不使用 ``QSettings``——它在 Windows 上默认写注册表，设置既
+不在项目里也无法查看与备份。
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
-
-
-def settings_file(session_root: Path) -> Path:
-    """插件设置文件位置：``<session>/yysls_chess/settings.json``。"""
-    return session_root / "yysls_chess" / "settings.json"
 
 
 def load_settings(path: Path) -> dict:
@@ -35,4 +30,4 @@ def save_settings(path: Path, data: dict) -> None:
                     encoding="utf-8")
 
 
-__all__ = ["load_settings", "save_settings", "settings_file"]
+__all__ = ["load_settings", "save_settings"]

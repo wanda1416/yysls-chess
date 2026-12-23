@@ -9,8 +9,8 @@ import cv2
 from loguru import logger
 from lvjiang.constants import PROJECT_ROOT
 from lvjiang.core.ocr.engine import OCREngine
-from lvjiang.core.paths import session_directory
 from lvjiang.i18n import tr
+from lvjiang.runtime.plugins import plugin_config_path
 from lvjiang.ui.widgets.button_styles import (
     apply_compact_button_style,
     apply_execution_button_style,
@@ -49,7 +49,7 @@ from ..core.rules import (
     piece_side,
 )
 from ..core.search import MateSolution, solve_mate
-from ..core.settings import load_settings, save_settings, settings_file
+from ..core.settings import load_settings, save_settings
 from ..core.ucci import UcciEngine, engine_fallback
 from ..core.vision import COLOR_BLACK, COLOR_RED, BoardReading
 
@@ -60,6 +60,8 @@ _BLACK_GLYPHS = {KING: "将", ADVISOR: "士", ELEPHANT: "象",
                  HORSE: "马", CHARIOT: "车", CANNON: "炮", PAWN: "卒"}
 _LINES = 9
 _RANKS = 10
+#: 外部引擎的下载与配置说明；指向本仓库文档目录。
+_ENGINE_DOC_URL = "https://github.com/wanda1416/yysls-chess/blob/main/docs/engine.md"
 
 
 def glyph_of(piece: int) -> str:
@@ -364,6 +366,8 @@ class ChessTab(QWidget):
         self._mode_group.addButton(self.hint_button)
         self._mode_group.addButton(self.auto_button)
         self._mode_group.buttonToggled.connect(self._sync_mode_buttons)
+        if load_settings(self._settings_path()).get("auto_mode"):
+            self.auto_button.setChecked(True)
         self._sync_mode_buttons()
         fit_button_width(self.hint_button, self.auto_button, minimum=86)
         options.addWidget(self.hint_button)
@@ -385,6 +389,13 @@ class ChessTab(QWidget):
         self._engine_group.buttonToggled.connect(self._sync_engine_buttons)
         engine_row.addWidget(self.builtin_button)
         engine_row.addWidget(self.external_button)
+
+        self.download_link = QLabel(f'<a href="{_ENGINE_DOC_URL}">{tr("下载说明")}</a>')
+        self.download_link.setOpenExternalLinks(True)
+        self.download_link.setTextFormat(Qt.TextFormat.RichText)
+        self.download_link.setToolTip(
+            tr("打开插件文档：该下载哪个引擎、NNUE 放哪、路径怎么填"))
+        engine_row.addWidget(self.download_link)
 
         self.think_label = QLabel(tr("思考时间"))
         engine_row.addSpacing(8)
@@ -420,6 +431,9 @@ class ChessTab(QWidget):
         self.engine_hint.setProperty("tone", "muted")
         self.engine_hint.setVisible(False)
         ctrl.addWidget(self.engine_hint)
+        saved = load_settings(self._settings_path())
+        if saved.get("engine_mode"):
+            self.external_button.setChecked(True)
         fit_button_width(self.builtin_button, self.external_button, minimum=86)
         self._sync_engine_buttons()
         root.addWidget(control)
@@ -549,6 +563,7 @@ class ChessTab(QWidget):
             self.auto_button,
             variant="action" if self.auto_button.isChecked() else "neutral")
         self._auto = self.auto_button.isChecked()
+        self._update_setting("auto_mode", self._auto)
 
     def _sync_engine_buttons(self, *_args) -> None:
         external = self.external_button.isChecked()
@@ -563,6 +578,7 @@ class ChessTab(QWidget):
         self.browse_button.setEnabled(external)
         self.engine_hint.setVisible(external)
         self.think_spin.setEnabled(True)
+        self._update_setting("engine_mode", external)
 
     def _load_think_ms(self) -> int:
         data = load_settings(self._settings_path())
@@ -573,13 +589,7 @@ class ChessTab(QWidget):
             return 1200
 
     def _save_think_ms(self, value: int) -> None:
-        target = self._settings_path()
-        data = load_settings(target)
-        data["think_ms"] = int(value)
-        try:
-            save_settings(target, data)
-        except OSError:
-            logger.opt(exception=True).warning("[yysls_chess] 保存思考时间失败")
+        self._update_setting("think_ms", int(value))
 
     def _browse_engine(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(
@@ -590,20 +600,24 @@ class ChessTab(QWidget):
             self._save_engine_path(path)
 
     def _settings_path(self) -> Path:
-        return settings_file(session_directory())
+        """设置文件走宿主的插件配置入口：``config/session/yysls_chess/settings.json``。"""
+        return plugin_config_path("yysls_chess", "settings.json")
+
+    def _update_setting(self, key: str, value: object) -> None:
+        target = self._settings_path()
+        data = load_settings(target)
+        data[key] = value
+        try:
+            save_settings(target, data)
+        except OSError:
+            logger.opt(exception=True).warning("[yysls_chess] 保存设置失败: {}", key)
 
     def _load_engine_path(self) -> str:
         data = load_settings(self._settings_path())
         return str(data.get("engine_path", "") or "")
 
     def _save_engine_path(self, path: str) -> None:
-        target = self._settings_path()
-        data = load_settings(target)
-        data["engine_path"] = path
-        try:
-            save_settings(target, data)
-        except OSError:
-            logger.opt(exception=True).warning("[yysls_chess] 保存引擎路径失败")
+        self._update_setting("engine_path", path)
 
     def _prepare_target(self):
         target = self._host._active_execution_target()

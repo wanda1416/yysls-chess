@@ -65,3 +65,5 @@ yysls_chess:
   "求解器：{name}": "Solver: {name}"
   "思考时间": "Think time"
   "外部引擎每步的思考时间；内置求解时用作兜底着法的搜索预算": "Think time per move for the external engine; for the built-in solver it budgets the fallback search"
+  "下载说明": "Download guide"
+  "打开插件文档：该下载哪个引擎、NNUE 放哪、路径怎么填": "Open the plugin docs: which engine to download, where the NNUE goes, how to fill the path"
