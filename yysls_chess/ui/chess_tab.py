@@ -1,6 +1,7 @@
-"""残局助手页签：开始 / 暂停 / 结束，只提示或自动落子，实时预览识别的棋盘与解法。"""
+"""残局助手页签：单行顶栏 + 左木纹棋盘舞台（含走子箭头）+ 右固定宽解法与设置栏。"""
 from __future__ import annotations
 
+import math
 import threading
 import time
 from pathlib import Path
@@ -11,21 +12,27 @@ from lvjiang.constants import PROJECT_ROOT
 from lvjiang.core.ocr.engine import OCREngine
 from lvjiang.i18n import tr
 from lvjiang.runtime.plugins import plugin_config_path
+from lvjiang.ui.widgets import SegmentedControl
 from lvjiang.ui.widgets.button_styles import (
     apply_compact_button_style,
+    apply_dialog_button_box_style,
     apply_execution_button_style,
     fit_button_width,
 )
 from lvjiang.ui.widgets.theme import ThemeTokens, current_tokens, get_theme_manager
-from PyQt6.QtCore import QObject, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
-    QButtonGroup,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSizePolicy,
     QSpinBox,
@@ -61,10 +68,8 @@ _BLACK_GLYPHS = {KING: "将", ADVISOR: "士", ELEPHANT: "象",
                  HORSE: "马", CHARIOT: "车", CANNON: "炮", PAWN: "卒"}
 _LINES = 9
 _RANKS = 10
-#: 棋子半径占格距的比例；末手高亮圈在此基础上放大 15%。
+#: 棋子半径占格距的比例。
 _PIECE_RATIO = 0.40
-#: 边缘额外留白（抗锯齿描边不能被视图边界切到）。
-_EDGE_PAD = 3.0
 #: 外部引擎的下载与配置说明；指向本仓库文档目录。
 _ENGINE_DOC_URL = "https://github.com/wanda1416/yysls-chess/blob/main/docs/engine.md"
 
@@ -78,12 +83,7 @@ def glyph_of(piece: int) -> str:
 def chess_stylesheet(t: ThemeTokens) -> str:
     """页签专属语义样式，颜色全部派生自宿主 ThemeTokens。"""
     return f"""
-QFrame[chessCard="true"] {{
-    background-color: {t.surface};
-    border: 1px solid {t.border};
-    border-radius: 8px;
-}}
-QLabel[chessTitle="true"] {{
+QLabel[chessSection="true"] {{
     color: {t.text};
     font-size: 13px;
     font-weight: 600;
@@ -122,6 +122,12 @@ QLabel[chessBadge="true"][chessTone="danger"] {{
 QLabel[chessDot="true"][chessTone="success"] {{ color: {t.success}; font-size: 11px; }}
 QLabel[chessDot="true"][chessTone="warning"] {{ color: {t.warning}; font-size: 11px; }}
 QLabel[chessDot="true"][chessTone="idle"] {{ color: {t.text_disabled}; font-size: 11px; }}
+QFrame[chessDivider="true"] {{
+    background-color: {t.border};
+    max-height: 1px;
+    min-height: 1px;
+    border: none;
+}}
 QFrame[chessNotice="true"] {{ border-radius: 6px; }}
 QFrame[chessNotice="true"][chessTone="info"] {{
     background-color: {t.info_surface};
@@ -138,15 +144,26 @@ QFrame[chessNotice="true"][chessTone="danger"] {{
 QLabel[chessNoticeText="true"][chessTone="info"] {{ color: {t.info}; font-size: 12px; }}
 QLabel[chessNoticeText="true"][chessTone="warning"] {{ color: {t.warning}; font-size: 12px; }}
 QLabel[chessNoticeText="true"][chessTone="danger"] {{ color: {t.danger}; font-size: 12px; }}
-QLabel[chessLine="true"] {{
-    color: {t.text_muted};
-    font-family: "Consolas", "Menlo", monospace;
-    font-size: 12px;
-}}
 QLabel[chessNext="true"] {{
     color: {t.text};
-    font-size: 22px;
-    font-weight: 600;
+    font-size: 20px;
+    font-weight: 700;
+}}
+QListWidget[chessLineList="true"] {{
+    background-color: {t.surface};
+    border: 1px solid {t.border};
+    border-radius: 6px;
+    padding: 4px;
+    font-family: "Consolas", "Menlo", monospace;
+    font-size: 12px;
+    outline: none;
+}}
+QListWidget[chessLineList="true"]::item {{
+    padding: 4px 8px;
+    border-radius: 4px;
+}}
+QListWidget[chessLineList="true"]::item:hover {{
+    background-color: {t.surface_hover};
 }}
 """
 
@@ -214,116 +231,343 @@ def _status_message(key: str) -> str:
     return mapping.get(key, "")
 
 
-class BoardView(QWidget):
-    """棋盘预览：按可用空间等比绘制 9×10 棋盘，格子始终保持正方形。
+class _EngineConfigDialog(QDialog):
+    """外部 UCCI 引擎配置弹窗：路径、思考时间与下载说明。"""
 
-    底部还有按钮、解法与统计，所以这里只要求一个很小的最小尺寸：空间不够时棋盘先
-    缩，而不是把下面的内容顶出面板。
-    """
+    def __init__(
+        self,
+        *,
+        engine_path: str,
+        think_ms: int,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("外部引擎配置"))
+        self.setMinimumWidth(440)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        path_label = QLabel(tr("引擎可执行文件"))
+        root.addWidget(path_label)
+
+        path_row = QHBoxLayout()
+        path_row.setSpacing(8)
+        self.path_edit = QLineEdit(engine_path)
+        self.path_edit.setPlaceholderText(tr("选择引擎可执行文件…"))
+        path_row.addWidget(self.path_edit, 1)
+
+        self.browse_button = QPushButton(tr("浏览…"))
+        apply_compact_button_style(self.browse_button, variant="neutral")
+        self.browse_button.clicked.connect(self._browse)
+        path_row.addWidget(self.browse_button)
+        root.addLayout(path_row)
+
+        think_row = QHBoxLayout()
+        think_row.setSpacing(8)
+        think_row.addWidget(QLabel(tr("思考时间")))
+        self.think_spin = QSpinBox()
+        self.think_spin.setRange(200, 10000)
+        self.think_spin.setSingleStep(100)
+        self.think_spin.setSuffix(" ms")
+        self.think_spin.setFixedWidth(104)
+        self.think_spin.setValue(think_ms)
+        self.think_spin.setToolTip(
+            tr("外部引擎每步的思考时间；内置求解时用作兜底着法的搜索预算"))
+        think_row.addWidget(self.think_spin)
+        think_row.addStretch(1)
+        root.addLayout(think_row)
+
+        hint_row = QHBoxLayout()
+        hint_row.setSpacing(8)
+        disclaimer = QLabel(
+            tr("引擎由你自行下载并自负其责，插件只按 UCCI 协议调用，不打包也不分发引擎"))
+        disclaimer.setWordWrap(True)
+        disclaimer.setProperty("tone", "muted")
+        hint_row.addWidget(disclaimer, 1)
+        self.download_link = QLabel(
+            f'<a href="{_ENGINE_DOC_URL}">{tr("下载说明")}</a>')
+        self.download_link.setOpenExternalLinks(True)
+        self.download_link.setTextFormat(Qt.TextFormat.RichText)
+        self.download_link.setToolTip(
+            tr("打开插件文档：该下载哪个引擎、NNUE 放哪、路径怎么填"))
+        hint_row.addWidget(self.download_link, 0, Qt.AlignmentFlag.AlignTop)
+        root.addLayout(hint_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        apply_dialog_button_box_style(buttons)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _browse(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self, tr("选择引擎可执行文件"), str(Path.home()),
+            tr("可执行文件 (*.exe);;所有文件 (*)"))
+        if path:
+            self.path_edit.setText(path)
+
+    def result_values(self) -> tuple[str, int]:
+        return self.path_edit.text().strip(), int(self.think_spin.value())
+
+
+class BoardView(QWidget):
+    """棋盘预览：在可用空间内等比居中绘制 9×10 棋盘、坐标、楚河汉界与建议着法箭头。"""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._board: tuple[int, ...] = tuple(0 for _ in range(_LINES * _RANKS))
         self._last_move: tuple[int, int] | None = None
-        self.setMinimumSize(120, 132)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self._suggested_move: tuple[int, int] | None = None
+        self.setMinimumSize(220, 240)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
 
-    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
-        return QSize(270, 300)
-
-    def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt API
-        return True
-
-    def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt API
-        """高度跟着宽度走（8:9 的格数 + 上下留白），别让卡片撑出大片空白。"""
-        return max(132, int((max(40, width) - 32) * 9 / 8) + 32)
-
-    def set_board(self, board: tuple[int, ...],
-                  last_move: tuple[int, int] | None = None) -> None:
+    def set_board(
+        self,
+        board: tuple[int, ...],
+        last_move: tuple[int, int] | None = None,
+    ) -> None:
         self._board = board
         self._last_move = last_move
         self.update()
 
-    def _layout(self) -> tuple[float, float, float]:
-        """返回（左边距, 上边距, 格距）：格子取正方形，整盘居中。
+    def set_suggested_move(self, move: tuple[int, int] | None) -> None:
+        self._suggested_move = move
+        self.update()
 
-        边缘棋子有一半在格线之外，所以留白必须按棋子半径算，否则最后一行的棋子会
-        被视图裁掉半截：先按固定留白估一版格距，再用「棋子半径 + 抗锯齿余量」迭代
-        收缩，保证最外圈棋子（含末手高亮圈）完整落在视图内。
-        """
-        width, height = float(self.width()), float(self.height())
-        step = min(max(4.0, (width - 24) / (_LINES - 1)),
-                   max(4.0, (height - 24) / (_RANKS - 1)))
-        for _ in range(3):
-            margin = step * (_PIECE_RATIO * 1.15) + _EDGE_PAD
-            step = min(max(4.0, (width - margin * 2) / (_LINES - 1)),
-                       max(4.0, (height - margin * 2) / (_RANKS - 1)))
-        left = (width - step * (_LINES - 1)) / 2
-        top = (height - step * (_RANKS - 1)) / 2
-        return left, top, step
+    def _layout(self) -> tuple[float, float, float, float, float, float, float]:
+        """返回（棋盘底left, 棋盘底top, 棋盘底w, 棋盘底h, 格线left, 格线top, 格距）。"""
+        w, h = float(self.width()), float(self.height())
+        # 左侧与上方留出坐标刻度区
+        gutter = max(16.0, min(w, h) * 0.055)
+        avail_w = max(40.0, w - gutter - 8.0)
+        avail_h = max(40.0, h - gutter - 8.0)
+
+        # 格子保持正方形，外加棋子半径留白
+        step = min(avail_w / _LINES, avail_h / _RANKS)
+        pad = step * (_PIECE_RATIO * 1.15) + 4.0
+        step = min(
+            max(4.0, (avail_w - pad * 2.0) / (_LINES - 1)),
+            max(4.0, (avail_h - pad * 2.0) / (_RANKS - 1)),
+        )
+        grid_w = step * (_LINES - 1)
+        grid_h = step * (_RANKS - 1)
+        board_w = grid_w + pad * 2.0
+        board_h = grid_h + pad * 2.0
+
+        total_w = gutter + board_w
+        total_h = gutter + board_h
+        origin_x = (w - total_w) / 2.0
+        origin_y = (h - total_h) / 2.0
+
+        board_left = origin_x + gutter
+        board_top = origin_y + gutter
+        grid_left = board_left + pad
+        grid_top = board_top + pad
+        return board_left, board_top, board_w, board_h, grid_left, grid_top, step
 
     def paintEvent(self, event):  # noqa: N802 - Qt API
         super().paintEvent(event)
         tokens = current_tokens()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(QRectF(0, 0, self.width(), self.height()),
-                         QColor(tokens.surface_alt))
 
-        left, top, step = self._layout()
+        if tokens.is_dark:
+            board_bg = QColor("#2d2720")
+            board_border = QColor("#52473a")
+            line_color = QColor("#736452")
+            coord_color = QColor("#9b9080")
+            river_color = QColor("#8d806d")
+        else:
+            board_bg = QColor("#ebd8b3")
+            board_border = QColor("#b89c6e")
+            line_color = QColor("#7a5e3b")
+            coord_color = QColor("#7a684c")
+            river_color = QColor("#8b6f47")
+
+        board_left, board_top, board_w, board_h, left, top, step = self._layout()
         right = left + step * (_LINES - 1)
         bottom = top + step * (_RANKS - 1)
 
-        line_pen = QPen(QColor(tokens.border_strong), max(1.0, step / 40))
-        painter.setPen(line_pen)
+        # 棋盘木底
+        painter.setBrush(board_bg)
+        painter.setPen(QPen(board_border, max(1.0, step / 36.0)))
+        painter.drawRoundedRect(QRectF(board_left, board_top, board_w, board_h), 6.0, 6.0)
+
+        # 坐标刻度（顶 1-9，左 1-10，与文字着法「行,列」严格对应）
+        gutter = max(14.0, board_left - max(0.0, board_left - step * 0.85))
+        coord_font = QFont(painter.font())
+        coord_font.setPixelSize(max(9, int(step * 0.34)))
+        painter.setFont(coord_font)
+        painter.setPen(coord_color)
+        for col in range(_LINES):
+            cx = left + step * col
+            painter.drawText(
+                QRectF(cx - step * 0.45, board_top - gutter, step * 0.9, gutter),
+                Qt.AlignmentFlag.AlignCenter,
+                str(col + 1),
+            )
+        for row in range(_RANKS):
+            cy = top + step * row
+            painter.drawText(
+                QRectF(board_left - gutter - 2.0, cy - step * 0.45, gutter, step * 0.9),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                str(row + 1),
+            )
+
+        # 格线
+        painter.setPen(QPen(line_color, max(1.0, step / 40.0)))
         for row in range(_RANKS):
             y = top + step * row
-            painter.drawLine(int(left), int(y), int(right), int(y))
+            painter.drawLine(QPointF(left, y), QPointF(right, y))
         for col in range(_LINES):
             x = left + step * col
             if col in (0, _LINES - 1):
-                painter.drawLine(int(x), int(top), int(x), int(bottom))
+                painter.drawLine(QPointF(x, top), QPointF(x, bottom))
                 continue
-            # 中间竖线在河界断开
-            painter.drawLine(int(x), int(top), int(x), int(top + step * 4))
-            painter.drawLine(int(x), int(top + step * 5), int(x), int(bottom))
+            painter.drawLine(QPointF(x, top), QPointF(x, top + step * 4))
+            painter.drawLine(QPointF(x, top + step * 5), QPointF(x, bottom))
 
-        painter.setPen(QPen(QColor(tokens.border), max(1.0, step / 60)))
+        # 九宫斜线
+        painter.setPen(QPen(line_color, max(1.0, step / 50.0)))
         for top_row, bottom_row in ((0, 2), (7, 9)):
             painter.drawLine(
-                int(left + step * 3), int(top + step * top_row),
-                int(left + step * 5), int(top + step * bottom_row))
+                QPointF(left + step * 3, top + step * top_row),
+                QPointF(left + step * 5, top + step * bottom_row),
+            )
             painter.drawLine(
-                int(left + step * 5), int(top + step * top_row),
-                int(left + step * 3), int(top + step * bottom_row))
+                QPointF(left + step * 5, top + step * top_row),
+                QPointF(left + step * 3, top + step * bottom_row),
+            )
 
+        # 楚河 汉界
+        river_font = QFont(painter.font())
+        river_font.setPixelSize(max(10, int(step * 0.44)))
+        river_font.setBold(True)
+        painter.setFont(river_font)
+        painter.setPen(river_color)
+        river_y = top + step * 4.0
+        painter.drawText(
+            QRectF(left + step * 0.8, river_y, step * 2.8, step),
+            Qt.AlignmentFlag.AlignCenter,
+            "楚 河",
+        )
+        painter.drawText(
+            QRectF(left + step * 4.4, river_y, step * 2.8, step),
+            Qt.AlignmentFlag.AlignCenter,
+            "汉 界",
+        )
+
+        # 棋子（双圈木棋质感）
         radius = step * _PIECE_RATIO
-        font = QFont(painter.font())
-        font.setPixelSize(max(7, int(radius * 1.25)))
-        font.setBold(True)
-        painter.setFont(font)
+        piece_font = QFont(painter.font())
+        piece_font.setPixelSize(max(8, int(radius * 1.18)))
+        piece_font.setBold(True)
+        painter.setFont(piece_font)
         for index, piece in enumerate(self._board):
             if not piece:
                 continue
             row, col = divmod(index, _LINES)
             cx = left + step * col
             cy = top + step * row
-            painter.setBrush(QColor("#f3efe4"))
-            painter.setPen(QPen(QColor(tokens.border_strong), max(1.0, step / 40)))
+            ink = QColor("#b3281f") if piece_side(piece) == RED else QColor("#1c1b18")
+            painter.setBrush(QColor("#f5efe2"))
+            painter.setPen(QPen(QColor("#8c7355"), max(1.0, step / 38.0)))
             painter.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
-            painter.setPen(QColor("#b3281f") if piece_side(piece) == RED
-                           else QColor("#1c1b18"))
-            painter.drawText(QRectF(cx - radius, cy - radius, radius * 2, radius * 2),
-                             Qt.AlignmentFlag.AlignCenter, glyph_of(piece))
+            inner_r = radius * 0.82
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(ink, max(1.0, step / 46.0)))
+            painter.drawEllipse(
+                QRectF(cx - inner_r, cy - inner_r, inner_r * 2, inner_r * 2))
+            painter.setPen(ink)
+            painter.drawText(
+                QRectF(cx - radius, cy - radius, radius * 2, radius * 2),
+                Qt.AlignmentFlag.AlignCenter,
+                glyph_of(piece),
+            )
 
+        # 末手落子圈
         if self._last_move is not None:
             row, col = divmod(self._last_move[1], _LINES)
             cx = left + step * col
             cy = top + step * row
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(tokens.accent), max(1.5, step / 14)))
-            painter.drawEllipse(QRectF(cx - radius * 1.15, cy - radius * 1.15,
-                                       radius * 2.3, radius * 2.3))
+            painter.setPen(QPen(QColor(tokens.accent), max(1.8, step / 15.0)))
+            painter.drawEllipse(
+                QRectF(cx - radius * 1.15, cy - radius * 1.15,
+                       radius * 2.3, radius * 2.3))
+
+        # 建议着法箭头（起手 → 落点）
+        if self._suggested_move is not None:
+            src_idx, dst_idx = self._suggested_move
+            if 0 <= src_idx < _LINES * _RANKS and 0 <= dst_idx < _LINES * _RANKS:
+                sr, sc = divmod(src_idx, _LINES)
+                dr, dc = divmod(dst_idx, _LINES)
+                sx, sy = left + step * sc, top + step * sr
+                dx, dy = left + step * dc, top + step * dr
+                self._draw_move_arrow(painter, sx, sy, dx, dy, step, tokens.accent)
+
+    @staticmethod
+    def _draw_move_arrow(
+        painter: QPainter,
+        sx: float,
+        sy: float,
+        dx: float,
+        dy: float,
+        step: float,
+        accent_hex: str,
+    ) -> None:
+        arrow_color = QColor(accent_hex)
+        arrow_color.setAlpha(215)
+        ring_r = step * (_PIECE_RATIO * 1.16)
+
+        # 起手虚线框 + 落点靶环
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        src_pen = QPen(arrow_color, max(1.8, step / 16.0), Qt.PenStyle.DashLine)
+        painter.setPen(src_pen)
+        painter.drawEllipse(
+            QRectF(sx - ring_r, sy - ring_r, ring_r * 2, ring_r * 2))
+
+        dst_pen = QPen(arrow_color, max(2.0, step / 14.0))
+        painter.setPen(dst_pen)
+        painter.drawEllipse(
+            QRectF(dx - ring_r, dy - ring_r, ring_r * 2, ring_r * 2))
+
+        # 箭头主干与三角箭头
+        vx, vy = dx - sx, dy - sy
+        dist = math.hypot(vx, vy)
+        if dist < 1.0:
+            return
+        ux, uy = vx / dist, vy / dist
+        start_pt = QPointF(sx + ux * (ring_r * 0.65), sy + uy * (ring_r * 0.65))
+        head_len = max(8.0, step * 0.34)
+        tip_pt = QPointF(dx - ux * (ring_r * 0.55), dy - uy * (ring_r * 0.55))
+        shaft_end = QPointF(tip_pt.x() - ux * head_len * 0.7, tip_pt.y() - uy * head_len * 0.7)
+
+        shaft_pen = QPen(arrow_color, max(2.6, step / 11.0))
+        shaft_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(shaft_pen)
+        painter.drawLine(start_pt, shaft_end)
+
+        px, py = -uy, ux
+        half_w = head_len * 0.48
+        base_pt = QPointF(tip_pt.x() - ux * head_len, tip_pt.y() - uy * head_len)
+        head = QPolygonF([
+            tip_pt,
+            QPointF(base_pt.x() + px * half_w, base_pt.y() + py * half_w),
+            QPointF(base_pt.x() - px * half_w, base_pt.y() - py * half_w),
+        ])
+        painter.setBrush(arrow_color)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPolygon(head)
 
 
 class _ChessSignals(QObject):
@@ -338,7 +582,7 @@ class _ChessSignals(QObject):
 
 
 class ChessTab(QWidget):
-    """控制器：开始 / 暂停 / 结束，运行期实时展示盘面与解法。"""
+    """控制器：开始 / 暂停 / 结束；左棋盘舞台 + 右固定宽解法与设置栏。"""
 
     def __init__(self, host):
         super().__init__(host)
@@ -349,7 +593,6 @@ class ChessTab(QWidget):
         self._target_id = ""
         self._running = False
         self._paused = False
-        self._auto = False
         self._rounds = 0
         self._board: tuple[int, ...] = tuple(0 for _ in range(_LINES * _RANKS))
         self._solution: MateSolution | None = None
@@ -360,6 +603,14 @@ class ChessTab(QWidget):
         self._unsubscribe = None
         self._theme_connected = False
         self._alive = True
+
+        saved = load_settings(self._settings_path())
+        self._auto = bool(saved.get("auto_mode", False))
+        self._external_engine = bool(saved.get("engine_mode", False))
+        self._engine_path = str(saved.get("engine_path", "") or "")
+        self._think_ms = self._parse_think_ms(saved.get("think_ms", 1200))
+        auto_next_init = bool(saved.get("auto_next", False))
+        next_limit_init = self._parse_next_limit(saved.get("next_limit", 10))
 
         self._signals = _ChessSignals(self)
         self._signals.state.connect(self._on_state)
@@ -372,171 +623,47 @@ class ChessTab(QWidget):
         self._signals.round.connect(self._on_round)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(10)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(8)
 
-        # 顶部：目标与状态，横跨两栏
-        header = QHBoxLayout()
-        header.setSpacing(6)
+        # ─── 1. 顶部单行紧凑工作栏 ────────────────────
+        top_card = QFrame()
+        top_card.setProperty("surface", "card")
+        top_row = QHBoxLayout(top_card)
+        top_row.setContentsMargins(10, 7, 10, 7)
+        top_row.setSpacing(8)
+
         self.target_dot = QLabel("●")
         self.target_dot.setProperty("chessDot", "true")
         self.target_dot.setProperty("chessTone", "idle")
-        header.addWidget(self.target_dot)
+        top_row.addWidget(self.target_dot)
+
         self.target_label = QLabel(tr("目标：未连接安卓设备"))
-        self.target_label.setWordWrap(True)
-        header.addWidget(self.target_label, 1)
+        self.target_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        top_row.addWidget(self.target_label, 1)
+
         self.state_badge = QLabel()
         self.state_badge.setProperty("chessBadge", "true")
         self.state_badge.setProperty("chessTone", "idle")
-        header.addWidget(self.state_badge)
-        root.addLayout(header)
+        top_row.addWidget(self.state_badge)
 
-        # 左右分区：左栏放状态、下一手与控制，右栏只放缩小的棋盘。
-        # 棋盘用来核对识别，不需要大；每步该走什么才是主输出。
-        body = QHBoxLayout()
-        body.setSpacing(10)
-        left = QVBoxLayout()
-        left.setSpacing(8)
-
-        next_card = QFrame()
-        next_card.setProperty("chessCard", "true")
-        next_layout = QVBoxLayout(next_card)
-        next_layout.setContentsMargins(12, 10, 12, 10)
-        next_layout.setSpacing(4)
-        self.next_caption = QLabel(tr("下一手"))
-        self.next_caption.setProperty("chessTitle", "true")
-        next_layout.addWidget(self.next_caption)
-        self.next_move = QLabel(tr("等待识别"))
-        self.next_move.setProperty("chessNext", "true")
-        self.next_move.setWordWrap(True)
-        next_layout.addWidget(self.next_move)
-        self.next_meta = QLabel("")
-        self.next_meta.setWordWrap(True)
-        self.next_meta.setProperty("tone", "muted")
-        next_layout.addWidget(self.next_meta)
-        self.line_label = QLabel(tr("尚未求解"))
-        self.line_label.setProperty("chessLine", "true")
-        self.line_label.setWordWrap(True)
-        next_layout.addWidget(self.line_label)
-        left.addWidget(next_card)
-
-        buttons = QHBoxLayout()
-        buttons.setSpacing(6)
         self.start_button = QPushButton(tr("开始"))
         self.pause_button = QPushButton(tr("暂停"))
         self.end_button = QPushButton(tr("结束"))
         apply_execution_button_style(self.start_button, "run")
-        apply_execution_button_style(self.pause_button, "pause")
-        apply_execution_button_style(self.end_button, "stop")
+        self.start_button.setFixedHeight(32)
+        apply_compact_button_style(self.pause_button, variant="neutral")
+        self.pause_button.setFixedHeight(32)
+        apply_compact_button_style(self.end_button, variant="neutral")
+        self.end_button.setFixedHeight(32)
+        fit_button_width(
+            self.start_button, self.pause_button, self.end_button, minimum=72)
         for button in (self.start_button, self.pause_button, self.end_button):
-            buttons.addWidget(button, 1)
-        left.addLayout(buttons)
+            top_row.addWidget(button)
+        root.addWidget(top_card)
 
-        options = QHBoxLayout()
-        options.setSpacing(6)
-        self.hint_button = QPushButton(tr("只提示"))
-        self.hint_button.setCheckable(True)
-        self.hint_button.setChecked(True)
-        self.auto_button = QPushButton(tr("自动落子"))
-        self.auto_button.setCheckable(True)
-        self._mode_group = QButtonGroup(self)
-        self._mode_group.setExclusive(True)
-        self._mode_group.addButton(self.hint_button)
-        self._mode_group.addButton(self.auto_button)
-        self._mode_group.buttonToggled.connect(self._sync_mode_buttons)
-        if load_settings(self._settings_path()).get("auto_mode"):
-            self.auto_button.setChecked(True)
-        self._sync_mode_buttons()
-        fit_button_width(self.hint_button, self.auto_button, minimum=78)
-        options.addWidget(self.hint_button)
-        options.addWidget(self.auto_button)
-        options.addStretch(1)
-        left.addLayout(options)
-
-        # 自动下一局：一局结束后点胜负面板右下角的「再来一局」，走满上限就停。
-        next_row = QHBoxLayout()
-        next_row.setSpacing(6)
-        self.auto_next_button = QPushButton(tr("自动下一局"))
-        self.auto_next_button.setCheckable(True)
-        self.auto_next_button.setToolTip(
-            tr("一局结束后自动点右下角的「再来一局」；走满设定局数就停"))
-        self.auto_next_button.setChecked(
-            bool(load_settings(self._settings_path()).get("auto_next")))
-        self.auto_next_button.toggled.connect(self._sync_next_buttons)
-        next_row.addWidget(self.auto_next_button)
-        self.limit_spin = QSpinBox()
-        self.limit_spin.setRange(1, 99)
-        self.limit_spin.setFixedWidth(72)
-        self.limit_spin.setSuffix(" " + tr("局"))
-        self.limit_spin.setValue(self._load_next_limit())
-        self.limit_spin.setToolTip(tr("这一轮最多走多少局；到上限就停手，避免无限刷"))
-        self.limit_spin.valueChanged.connect(self._save_next_limit)
-        next_row.addWidget(self.limit_spin)
-        next_row.addStretch(1)
-        left.addLayout(next_row)
-        self._sync_next_buttons()
-        fit_button_width(self.auto_next_button, minimum=78)
-
-        engine_row = QHBoxLayout()
-        engine_row.setSpacing(6)
-        self.builtin_button = QPushButton(tr("内置求解"))
-        self.builtin_button.setCheckable(True)
-        self.builtin_button.setChecked(True)
-        self.external_button = QPushButton(tr("外部引擎"))
-        self.external_button.setCheckable(True)
-        self.external_button.setToolTip(
-            tr("引擎由你自行下载并自负其责，插件只按 UCCI 协议调用，不打包也不分发引擎"))
-        self._engine_group = QButtonGroup(self)
-        self._engine_group.setExclusive(True)
-        self._engine_group.addButton(self.builtin_button)
-        self._engine_group.addButton(self.external_button)
-        self._engine_group.buttonToggled.connect(self._sync_engine_buttons)
-        engine_row.addWidget(self.builtin_button)
-        engine_row.addWidget(self.external_button)
-        self.download_link = QLabel(f'<a href="{_ENGINE_DOC_URL}">{tr("下载说明")}</a>')
-        self.download_link.setOpenExternalLinks(True)
-        self.download_link.setTextFormat(Qt.TextFormat.RichText)
-        self.download_link.setToolTip(
-            tr("打开插件文档：该下载哪个引擎、NNUE 放哪、路径怎么填"))
-        engine_row.addWidget(self.download_link)
-        engine_row.addStretch(1)
-        left.addLayout(engine_row)
-
-        # 引擎相关控件只在外部模式出现：用内置求解时它们全是噪音。
-        self.engine_box = QWidget()
-        engine_layout = QVBoxLayout(self.engine_box)
-        engine_layout.setContentsMargins(0, 0, 0, 0)
-        engine_layout.setSpacing(6)
-        path_row = QHBoxLayout()
-        path_row.setSpacing(6)
-        self.engine_path = QLineEdit(self._load_engine_path())
-        self.engine_path.setPlaceholderText(tr("选择引擎可执行文件…"))
-        path_row.addWidget(self.engine_path, 1)
-        self.browse_button = QPushButton(tr("浏览…"))
-        apply_compact_button_style(self.browse_button)
-        self.browse_button.clicked.connect(self._browse_engine)
-        fit_button_width(self.browse_button, minimum=64)
-        path_row.addWidget(self.browse_button)
-        engine_layout.addLayout(path_row)
-
-        think_row = QHBoxLayout()
-        think_row.setSpacing(6)
-        self.think_label = QLabel(tr("思考时间"))
-        think_row.addWidget(self.think_label)
-        self.think_spin = QSpinBox()
-        self.think_spin.setRange(200, 10000)
-        self.think_spin.setSingleStep(100)
-        self.think_spin.setSuffix(" ms")
-        self.think_spin.setFixedWidth(96)
-        self.think_spin.setValue(self._load_think_ms())
-        self.think_spin.setToolTip(
-            tr("外部引擎每步的思考时间；内置求解时用作兜底着法的搜索预算"))
-        self.think_spin.valueChanged.connect(self._save_think_ms)
-        think_row.addWidget(self.think_spin)
-        think_row.addStretch(1)
-        engine_layout.addLayout(think_row)
-        left.addWidget(self.engine_box)
-
+        # ─── 2. 内联提示条（仅异常/结果时出现）─────────
         self.notice_bar = QFrame()
         self.notice_bar.setProperty("chessNotice", "true")
         self.notice_bar.setProperty("chessTone", "info")
@@ -548,35 +675,172 @@ class ChessTab(QWidget):
         self.status_label.setProperty("chessTone", "info")
         notice_layout.addWidget(self.status_label)
         self.notice_bar.setVisible(False)
-        left.addWidget(self.notice_bar)
-        left.addStretch(1)
+        root.addWidget(self.notice_bar)
+
+        # ─── 3. 主体双栏：左棋盘舞台 + 右固定宽侧栏 ───
+        body = QHBoxLayout()
+        body.setSpacing(8)
 
         board_card = QFrame()
-        board_card.setProperty("chessCard", "true")
+        board_card.setProperty("surface", "card")
         board_layout = QVBoxLayout(board_card)
-        board_layout.setContentsMargins(8, 8, 8, 8)
-        board_layout.setSpacing(0)
+        board_layout.setContentsMargins(12, 10, 12, 10)
+        board_layout.setSpacing(8)
+
+        board_header = QHBoxLayout()
+        board_header.setSpacing(8)
+        board_title = QLabel(tr("识别棋盘"))
+        board_title.setProperty("chessSection", "true")
+        board_header.addWidget(board_title)
+        board_header.addStretch(1)
+        self.board_stats_label = QLabel()
+        self.board_stats_label.setProperty("tone", "muted")
+        board_header.addWidget(self.board_stats_label)
+        board_layout.addLayout(board_header)
+
         self.board_view = BoardView()
-        board_layout.addWidget(self.board_view)
-        right = QVBoxLayout()
-        right.setSpacing(6)
-        right.addWidget(board_card)
-        right.addStretch(1)
+        board_layout.addWidget(self.board_view, 1)
+        body.addWidget(board_card, 1)
 
-        body.addLayout(left, 4)
-        body.addLayout(right, 6)
+        # 右栏：固定宽侧栏（建议着法 + 运行设置）
+        side_panel = QWidget()
+        side_panel.setFixedWidth(304)
+        side_layout = QVBoxLayout(side_panel)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(8)
+
+        # 卡 1：建议着法与连杀主变
+        solution_card = QFrame()
+        solution_card.setProperty("surface", "card")
+        sol_layout = QVBoxLayout(solution_card)
+        sol_layout.setContentsMargins(12, 10, 12, 10)
+        sol_layout.setSpacing(8)
+
+        sol_header = QHBoxLayout()
+        sol_header.setSpacing(6)
+        self.next_caption = QLabel(tr("建议着法"))
+        self.next_caption.setProperty("chessSection", "true")
+        sol_header.addWidget(self.next_caption)
+        sol_header.addStretch(1)
+        self.solve_tag = QLabel()
+        self.solve_tag.setProperty("chessBadge", "true")
+        self.solve_tag.setProperty("chessTone", "info")
+        self.solve_tag.setVisible(False)
+        sol_header.addWidget(self.solve_tag)
+        sol_layout.addLayout(sol_header)
+
+        self.next_move = QLabel(tr("等待识别"))
+        self.next_move.setProperty("chessNext", "true")
+        self.next_move.setWordWrap(True)
+        sol_layout.addWidget(self.next_move)
+
+        self.next_meta = QLabel("")
+        self.next_meta.setWordWrap(True)
+        self.next_meta.setProperty("tone", "muted")
+        self.next_meta.setVisible(False)
+        sol_layout.addWidget(self.next_meta)
+
+        sol_sep = QFrame()
+        sol_sep.setProperty("chessDivider", "true")
+        sol_layout.addWidget(sol_sep)
+
+        self.line_empty_label = QLabel(tr("尚未求解"))
+        self.line_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.line_empty_label.setWordWrap(True)
+        self.line_empty_label.setProperty("tone", "muted")
+        sol_layout.addWidget(self.line_empty_label, 1)
+
+        self.line_list = QListWidget()
+        self.line_list.setProperty("chessLineList", "true")
+        self.line_list.setVisible(False)
+        sol_layout.addWidget(self.line_list, 1)
+        side_layout.addWidget(solution_card, 1)
+
+        # 卡 2：运行设置
+        settings_card = QFrame()
+        settings_card.setProperty("surface", "card")
+        settings_layout = QVBoxLayout(settings_card)
+        settings_layout.setContentsMargins(12, 10, 12, 10)
+        settings_layout.setSpacing(8)
+
+        settings_title = QLabel(tr("运行设置"))
+        settings_title.setProperty("chessSection", "true")
+        settings_layout.addWidget(settings_title)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        mode_lbl = QLabel(tr("模式"))
+        mode_lbl.setProperty("tone", "muted")
+        mode_row.addWidget(mode_lbl)
+        self.mode_segment = SegmentedControl(
+            [(False, tr("只提示")), (True, tr("自动落子"))],
+            current=self._auto,
+        )
+        self.mode_segment.current_changed.connect(self._on_mode_changed)
+        mode_row.addWidget(self.mode_segment, 1)
+        settings_layout.addLayout(mode_row)
+
+        next_row = QHBoxLayout()
+        next_row.setSpacing(6)
+        self.auto_next_check = QCheckBox(tr("自动下一局"))
+        self.auto_next_check.setToolTip(
+            tr("一局结束后自动点右下角的「再来一局」；走满设定局数就停"))
+        self.auto_next_check.setChecked(auto_next_init)
+        self.auto_next_check.toggled.connect(self._on_auto_next_toggled)
+        next_row.addWidget(self.auto_next_check)
+        next_row.addStretch(1)
+
+        self.round_badge = QLabel()
+        self.round_badge.setProperty("tone", "muted")
+        self.round_badge.setVisible(False)
+        next_row.addWidget(self.round_badge)
+
+        self.limit_spin = QSpinBox()
+        self.limit_spin.setRange(1, 99)
+        self.limit_spin.setFixedWidth(72)
+        self.limit_spin.setSuffix(" " + tr("局"))
+        self.limit_spin.setValue(next_limit_init)
+        self.limit_spin.setEnabled(auto_next_init)
+        self.limit_spin.setToolTip(tr("这一轮最多走多少局；到上限就停手，避免无限刷"))
+        self.limit_spin.valueChanged.connect(self._save_next_limit)
+        next_row.addWidget(self.limit_spin)
+        settings_layout.addLayout(next_row)
+
+        engine_row = QHBoxLayout()
+        engine_row.setSpacing(8)
+        engine_lbl = QLabel(tr("求解"))
+        engine_lbl.setProperty("tone", "muted")
+        engine_row.addWidget(engine_lbl)
+        self.engine_segment = SegmentedControl(
+            [(False, tr("内置求解")), (True, tr("外部引擎"))],
+            current=self._external_engine,
+        )
+        self.engine_segment.current_changed.connect(self._on_engine_mode_changed)
+        engine_row.addWidget(self.engine_segment, 1)
+        settings_layout.addLayout(engine_row)
+
+        # 单行紧凑外部引擎摘要 + 配置入口（无多行高度跳动）
+        self.engine_summary_row = QWidget()
+        summary_layout = QHBoxLayout(self.engine_summary_row)
+        summary_layout.setContentsMargins(0, 0, 0, 0)
+        summary_layout.setSpacing(6)
+        self.engine_summary_label = QLabel()
+        self.engine_summary_label.setProperty("tone", "muted")
+        self.engine_summary_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        summary_layout.addWidget(self.engine_summary_label, 1)
+
+        self.engine_config_button = QPushButton(tr("配置…"))
+        apply_compact_button_style(self.engine_config_button, variant="neutral")
+        self.engine_config_button.clicked.connect(self._open_engine_config)
+        summary_layout.addWidget(self.engine_config_button)
+        self.engine_summary_row.setVisible(self._external_engine)
+        settings_layout.addWidget(self.engine_summary_row)
+        self._refresh_engine_summary()
+
+        side_layout.addWidget(settings_card)
+        body.addWidget(side_panel)
         root.addLayout(body, 1)
-
-        saved = load_settings(self._settings_path())
-        if saved.get("engine_mode"):
-            self.external_button.setChecked(True)
-        fit_button_width(self.builtin_button, self.external_button, minimum=78)
-        self._sync_engine_buttons()
-
-        self.stats_label = QLabel()
-        self.stats_label.setWordWrap(True)
-        self.stats_label.setProperty("tone", "muted")
-        root.addWidget(self.stats_label)
 
         self.start_button.clicked.connect(self._start)
         self.pause_button.clicked.connect(self._pause)
@@ -634,7 +898,8 @@ class ChessTab(QWidget):
     def _on_theme_changed(self, _theme: str) -> None:
         if not self._alive:
             return
-        self._sync_mode_buttons()
+        self._refresh_buttons()
+        apply_compact_button_style(self.engine_config_button, variant="neutral")
         self.board_view.update()
 
     def on_run_started(self, event) -> None:
@@ -651,66 +916,63 @@ class ChessTab(QWidget):
     def on_run_control_changed(self, event) -> None:
         pass
 
-    # ─── 开始 / 暂停 / 结束 ───────────────────────────
+    # ─── 设置变更（仅用户交互触发写盘）─────────────────
 
-    def _sync_mode_buttons(self, *_args) -> None:
-        apply_compact_button_style(
-            self.hint_button,
-            variant="action" if self.hint_button.isChecked() else "neutral")
-        apply_compact_button_style(
-            self.auto_button,
-            variant="action" if self.auto_button.isChecked() else "neutral")
-        self._auto = self.auto_button.isChecked()
+    def _on_mode_changed(self, value: object) -> None:
+        self._auto = bool(value)
         self._update_setting("auto_mode", self._auto)
 
-    def _sync_engine_buttons(self, *_args) -> None:
-        external = self.external_button.isChecked()
-        apply_compact_button_style(
-            self.builtin_button,
-            variant="action" if not external else "neutral")
-        apply_compact_button_style(
-            self.external_button,
-            variant="action" if external else "neutral")
-        fit_button_width(self.builtin_button, self.external_button, minimum=78)
-        self.engine_box.setVisible(external)
-        self.download_link.setVisible(external)
-        self._update_setting("engine_mode", external)
+    def _on_engine_mode_changed(self, value: object) -> None:
+        self._external_engine = bool(value)
+        self.engine_summary_row.setVisible(self._external_engine)
+        self._update_setting("engine_mode", self._external_engine)
 
-    def _sync_next_buttons(self, *_args) -> None:
-        enabled = self.auto_next_button.isChecked()
-        apply_compact_button_style(
-            self.auto_next_button, variant="action" if enabled else "neutral")
-        self.limit_spin.setEnabled(enabled and not self._running)
-        self._update_setting("auto_next", enabled)
+    def _on_auto_next_toggled(self, checked: bool) -> None:
+        self.limit_spin.setEnabled(checked and not self._running)
+        self._update_setting("auto_next", bool(checked))
+        self._refresh_stats()
 
-    def _load_next_limit(self) -> int:
-        value = load_settings(self._settings_path()).get("next_limit", 10)
+    def _open_engine_config(self) -> None:
+        dialog = _EngineConfigDialog(
+            engine_path=self._engine_path,
+            think_ms=self._think_ms,
+            parent=self,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            path, think_ms = dialog.result_values()
+            self._engine_path = path
+            self._think_ms = think_ms
+            self._update_setting("engine_path", path)
+            self._update_setting("think_ms", think_ms)
+            self._refresh_engine_summary()
+
+    def _refresh_engine_summary(self) -> None:
+        if self._engine_path:
+            name = Path(self._engine_path).name
+            self.engine_summary_label.setText(f"{name} · {self._think_ms} ms")
+            self.engine_summary_label.setToolTip(self._engine_path)
+        else:
+            self.engine_summary_label.setText(
+                tr("未选择引擎 · {ms} ms").format(ms=self._think_ms))
+            self.engine_summary_label.setToolTip("")
+
+    @staticmethod
+    def _parse_next_limit(value: object) -> int:
         try:
-            return max(1, min(99, int(value)))
+            return max(1, min(99, int(value)))  # type: ignore[arg-type]
         except (TypeError, ValueError):
             return 10
 
-    def _save_next_limit(self, value: int) -> None:
-        self._update_setting("next_limit", int(value))
-
-    def _load_think_ms(self) -> int:
-        data = load_settings(self._settings_path())
-        value = data.get("think_ms", 1200)
+    @staticmethod
+    def _parse_think_ms(value: object) -> int:
         try:
-            return max(200, min(10000, int(value)))
+            return max(200, min(10000, int(value)))  # type: ignore[arg-type]
         except (TypeError, ValueError):
             return 1200
 
-    def _save_think_ms(self, value: int) -> None:
-        self._update_setting("think_ms", int(value))
-
-    def _browse_engine(self) -> None:
-        path, _filter = QFileDialog.getOpenFileName(
-            self, tr("选择引擎可执行文件"), str(Path.home()),
-            tr("可执行文件 (*.exe);;所有文件 (*)"))
-        if path:
-            self.engine_path.setText(path)
-            self._save_engine_path(path)
+    def _save_next_limit(self, value: int) -> None:
+        self._update_setting("next_limit", int(value))
+        self._refresh_stats()
 
     def _settings_path(self) -> Path:
         """设置文件走宿主的插件配置入口：``config/session/yysls_chess/settings.json``。"""
@@ -725,12 +987,7 @@ class ChessTab(QWidget):
         except OSError:
             logger.opt(exception=True).warning("[yysls_chess] 保存设置失败: {}", key)
 
-    def _load_engine_path(self) -> str:
-        data = load_settings(self._settings_path())
-        return str(data.get("engine_path", "") or "")
-
-    def _save_engine_path(self, path: str) -> None:
-        self._update_setting("engine_path", path)
+    # ─── 开始 / 暂停 / 结束 ───────────────────────────
 
     def _prepare_target(self):
         target = self._host._active_execution_target()
@@ -754,12 +1011,11 @@ class ChessTab(QWidget):
             return
         snapshot = target.snapshot()
         engine: UcciEngine | None = None
-        if self.external_button.isChecked():
-            path = self.engine_path.text().strip()
+        if self._external_engine:
+            path = self._engine_path.strip()
             if not path or not Path(path).is_file():
                 self._show_notice(tr("请先选择引擎可执行文件"), tone="warning")
                 return
-            self._save_engine_path(path)
             engine = UcciEngine(path)
             try:
                 engine.start()
@@ -768,13 +1024,13 @@ class ChessTab(QWidget):
                     tr("引擎启动失败：{error}").format(error=error), tone="danger")
                 return
         self._engine = engine
-        think_ms = int(self.think_spin.value())
+        think_ms = int(self._think_ms)
         solver = solve_mate if engine is None else (lambda position, **kwargs: None)
         fallback = (best_move if engine is None
                     else engine_fallback(engine, movetime_ms=think_ms))
         self._generation += 1
         generation = self._generation
-        self._auto = self.auto_button.isChecked()
+        self._auto = bool(self.mode_segment.value())
         player = ChessPlayer(
             capture=lambda: snapshot.capture.capture(),
             tap=lambda x, y: snapshot.input_ctrl.click_screen(
@@ -794,7 +1050,7 @@ class ChessTab(QWidget):
                 generation, move, score),
             on_error=lambda error: self._signals.error.emit(generation, error),
             on_failure_frame=self._save_failure_frame,
-            auto_next=self.auto_next_button.isChecked(),
+            auto_next=self.auto_next_check.isChecked(),
             next_limit=int(self.limit_spin.value()),
             on_round=lambda rounds: self._signals.round.emit(generation, rounds),
         )
@@ -807,9 +1063,8 @@ class ChessTab(QWidget):
         self._last_move = None
         self._board = tuple(0 for _ in range(_LINES * _RANKS))
         self.board_view.set_board(self._board, None)
-        self.next_move.setText(tr("等待识别"))
-        self.next_meta.setText("")
-        self.line_label.setText(tr("尚未求解"))
+        self.board_view.set_suggested_move(None)
+        self._clear_solution_display()
         self._set_target_display(
             tr("目标：{name}").format(name=target.display_name), "success")
         self._hide_notice()
@@ -835,9 +1090,8 @@ class ChessTab(QWidget):
         self._solution = None
         self._last_move = None
         self.board_view.set_board(self._board, None)
-        self.next_move.setText(tr("等待识别"))
-        self.next_meta.setText("")
-        self.line_label.setText(tr("尚未求解"))
+        self.board_view.set_suggested_move(None)
+        self._clear_solution_display()
         self._set_badge("idle")
         self._hide_notice()
         self._refresh_stats()
@@ -864,20 +1118,16 @@ class ChessTab(QWidget):
             return
         if key in {"paused", "place_failed", "blocked", "finished", "won", "lost",
                    "limit_reached", "next_timeout"}:
-            # 循环自己收尾（将死、失败、被宿主任务打断）：不是用户暂停，
-            # 因此不能把 _paused 留着，否则「结束」会在对局结束后仍然可点。
             self._player = None
             self._paused = False
             self._set_running(False)
         self._set_badge(key)
         if key == "next_round":
-            # 换局了：上一盘的末手高亮与解法都不能留到新残局上。
             self._solution = None
             self._last_move = None
             self.board_view.set_board(self._board, None)
-            self.next_move.setText(tr("等待识别"))
-            self.next_meta.setText("")
-            self.line_label.setText(tr("尚未求解"))
+            self.board_view.set_suggested_move(None)
+            self._clear_solution_display()
         message = _status_message(key)
         if message:
             tone = ("info" if key in {"finished", "won", "round_won", "round_finished",
@@ -912,6 +1162,7 @@ class ChessTab(QWidget):
             return
         self._last_move = record.target
         self.board_view.set_board(self._board, self._last_move)
+        self.board_view.set_suggested_move(None)
 
     def _on_solution(self, generation: int, solution: object) -> None:
         if not self._alive or generation != self._generation:
@@ -919,10 +1170,17 @@ class ChessTab(QWidget):
         if not isinstance(solution, MateSolution):
             return
         self._solution = solution
-        meta, first, rest = self._format_solution(solution)
+        meta, first, entries = self._format_solution(solution)
         self.next_move.setText(first)
         self.next_meta.setText(meta)
-        self.line_label.setText(rest)
+        self.next_meta.setVisible(True)
+        self.solve_tag.setText(tr("{mate} 步将死").format(mate=solution.mate_in))
+        self.solve_tag.setProperty("chessTone", "success")
+        _repolish(self.solve_tag)
+        self.solve_tag.setVisible(True)
+        self._populate_line_list(entries)
+        suggested = solution.line[0] if solution.line else None
+        self.board_view.set_suggested_move(suggested)
 
     def _on_fallback(self, generation: int, move: object, score: int) -> None:
         """没有将死时给出的按子力着法。"""
@@ -931,9 +1189,41 @@ class ChessTab(QWidget):
         if not isinstance(move, tuple) or len(move) != 2:
             return
         self._solution = None
-        self.next_move.setText(self._format_move(move))
+        formatted = self._format_move(move)
+        self.next_move.setText(formatted)
         self.next_meta.setText(tr("按子力走 · 评估 {score}").format(score=score))
-        self.line_label.setText("")
+        self.next_meta.setVisible(True)
+        self.solve_tag.setText(tr("按子力走"))
+        self.solve_tag.setProperty("chessTone", "info")
+        _repolish(self.solve_tag)
+        self.solve_tag.setVisible(True)
+        self._populate_line_list([formatted])
+        self.board_view.set_suggested_move((int(move[0]), int(move[1])))
+
+    def _populate_line_list(self, entries: list[str]) -> None:
+        self.line_list.clear()
+        if not entries:
+            self.line_list.setVisible(False)
+            self.line_empty_label.setVisible(True)
+            return
+        for idx, text in enumerate(entries, start=1):
+            item = QListWidgetItem(f"{idx}. {text}")
+            if idx == 1:
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+            self.line_list.addItem(item)
+        self.line_empty_label.setVisible(False)
+        self.line_list.setVisible(True)
+
+    def _clear_solution_display(self) -> None:
+        self.next_move.setText(tr("等待识别"))
+        self.next_meta.setText("")
+        self.next_meta.setVisible(False)
+        self.solve_tag.setVisible(False)
+        self.line_list.clear()
+        self.line_list.setVisible(False)
+        self.line_empty_label.setVisible(True)
 
     def _format_move(self, move: tuple[int, int]) -> str:
         piece = self._board[move[0]] if 0 <= move[0] < len(self._board) else 0
@@ -959,8 +1249,8 @@ class ChessTab(QWidget):
         self._rounds = rounds
         self._refresh_stats()
 
-    def _format_solution(self, solution: MateSolution) -> tuple[str, str, str]:
-        """把主变拆成（概要, 第一手, 后续着法）；第一手要单独放大显示。"""
+    def _format_solution(self, solution: MateSolution) -> tuple[str, str, list[str]]:
+        """把主变拆成（概要, 第一手, 全部着法列表）。"""
         position = Position(self._board)
         entries: list[str] = []
         for move in solution.line:
@@ -976,7 +1266,7 @@ class ChessTab(QWidget):
             mate=solution.mate_in, nodes=solution.nodes,
             seconds=f"{solution.elapsed:.1f}")
         first = entries[0] if entries else tr("等待识别")
-        return meta, first, "\n".join(entries[1:])
+        return meta, first, entries
 
     def _save_failure_frame(self, frame, note: str) -> None:
         """落子失败时把当时画面存到 logs/diagnostics/chess，按实图定位。"""
@@ -1003,22 +1293,23 @@ class ChessTab(QWidget):
 
     def _refresh_buttons(self) -> None:
         idle = not self._running
+        can_end = self._running or self._paused
         self.start_button.setEnabled(idle)
         self.pause_button.setEnabled(self._running)
-        self.end_button.setEnabled(self._running or self._paused)
-        self.hint_button.setEnabled(idle)
-        self.auto_button.setEnabled(idle)
-        self.builtin_button.setEnabled(idle)
-        self.external_button.setEnabled(idle)
-        self.engine_box.setEnabled(idle)
-        self.auto_next_button.setEnabled(idle)
-        self.limit_spin.setEnabled(idle and self.auto_next_button.isChecked())
+        self.end_button.setEnabled(can_end)
+        self.mode_segment.setEnabled(idle)
+        self.engine_segment.setEnabled(idle)
+        self.engine_config_button.setEnabled(idle)
+        self.auto_next_check.setEnabled(idle)
+        self.limit_spin.setEnabled(idle and self.auto_next_check.isChecked())
         apply_execution_button_style(
             self.start_button, "run" if idle else "disabled")
-        apply_execution_button_style(
-            self.pause_button, "pause" if self._running else "disabled")
-        apply_execution_button_style(
-            self.end_button, "stop" if (self._running or self._paused) else "disabled")
+        self.start_button.setFixedHeight(32)
+        apply_compact_button_style(self.pause_button, variant="neutral")
+        self.pause_button.setFixedHeight(32)
+        apply_compact_button_style(
+            self.end_button, variant="danger" if can_end else "neutral")
+        self.end_button.setFixedHeight(32)
         self.start_button.setText(tr("开始"))
 
     def _set_badge(self, key: str) -> None:
@@ -1040,21 +1331,18 @@ class ChessTab(QWidget):
     def _refresh_stats(self) -> None:
         red = sum(1 for piece in self._board if piece and piece_side(piece) == RED)
         black = sum(1 for piece in self._board if piece and piece_side(piece) == BLACK)
-        parts = [
-            tr("模式：{mode}").format(mode=tr("自动落子") if self._auto else tr("只提示")),
-            tr("求解器：{name}").format(
-                name=tr("外部引擎") if self.external_button.isChecked()
-                else tr("内置求解")),
-            tr("盘面：红 {red} 子 / 黑 {black} 子").format(red=red, black=black),
-        ]
+        parts = [tr("红 {red} 子 / 黑 {black} 子").format(red=red, black=black)]
         if self._reading is not None:
-            parts.append(tr("画面：红 {red} / 黑 {black}").format(
+            parts.append(tr("画面 {red}/{black}").format(
                 red=self._reading.count(COLOR_RED),
                 black=self._reading.count(COLOR_BLACK)))
-        if self.auto_next_button.isChecked():
-            parts.append(tr("本轮 {done}/{limit} 局").format(
-                done=self._rounds, limit=self.limit_spin.value()))
-        self.stats_label.setText(" · ".join(parts))
+        self.board_stats_label.setText(" · ".join(parts))
+
+        if self.auto_next_check.isChecked() and (self._running or self._rounds > 0):
+            self.round_badge.setText(f"{self._rounds}/{self.limit_spin.value()}")
+            self.round_badge.setVisible(True)
+        else:
+            self.round_badge.setVisible(False)
 
     # ─── 生命周期 ─────────────────────────────────────
 
