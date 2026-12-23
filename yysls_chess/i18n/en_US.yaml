@@ -63,3 +63,5 @@ yysls_chess:
   "引擎启动失败：{error}": "Engine failed to start: {error}"
   "引擎由你自行下载并自负其责，插件只按 UCCI 协议调用，不打包也不分发引擎": "You download the engine yourself and are responsible for it; the plugin only speaks UCCI and never bundles or ships an engine"
   "求解器：{name}": "Solver: {name}"
+  "思考时间": "Think time"
+  "外部引擎每步的思考时间；内置求解时用作兜底着法的搜索预算": "Think time per move for the external engine; for the built-in solver it budgets the fallback search"

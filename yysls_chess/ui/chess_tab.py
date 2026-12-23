@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -364,7 +365,7 @@ class ChessTab(QWidget):
         self._mode_group.addButton(self.auto_button)
         self._mode_group.buttonToggled.connect(self._sync_mode_buttons)
         self._sync_mode_buttons()
-        fit_button_width(self.hint_button, self.auto_button)
+        fit_button_width(self.hint_button, self.auto_button, minimum=86)
         options.addWidget(self.hint_button)
         options.addWidget(self.auto_button)
         options.addStretch(1)
@@ -382,16 +383,36 @@ class ChessTab(QWidget):
         self._engine_group.addButton(self.builtin_button)
         self._engine_group.addButton(self.external_button)
         self._engine_group.buttonToggled.connect(self._sync_engine_buttons)
-        fit_button_width(self.builtin_button, self.external_button)
         engine_row.addWidget(self.builtin_button)
         engine_row.addWidget(self.external_button)
+
+        self.think_label = QLabel(tr("思考时间"))
+        engine_row.addSpacing(8)
+        engine_row.addWidget(self.think_label)
+        self.think_spin = QSpinBox()
+        self.think_spin.setRange(200, 10000)
+        self.think_spin.setSingleStep(100)
+        self.think_spin.setSuffix(" ms")
+        self.think_spin.setFixedWidth(96)
+        self.think_spin.setValue(self._load_think_ms())
+        self.think_spin.setToolTip(
+            tr("外部引擎每步的思考时间；内置求解时用作兜底着法的搜索预算"))
+        self.think_spin.valueChanged.connect(self._save_think_ms)
+        engine_row.addWidget(self.think_spin)
+        engine_row.addStretch(1)
+        ctrl.addLayout(engine_row)
+
+        path_row = QHBoxLayout()
+        path_row.setSpacing(6)
         self.engine_path = QLineEdit(self._load_engine_path())
         self.engine_path.setPlaceholderText(tr("选择引擎可执行文件…"))
-        engine_row.addWidget(self.engine_path, 1)
+        path_row.addWidget(self.engine_path, 1)
         self.browse_button = QPushButton(tr("浏览…"))
+        apply_compact_button_style(self.browse_button)
         self.browse_button.clicked.connect(self._browse_engine)
-        engine_row.addWidget(self.browse_button)
-        ctrl.addLayout(engine_row)
+        fit_button_width(self.browse_button, minimum=64)
+        path_row.addWidget(self.browse_button)
+        ctrl.addLayout(path_row)
 
         self.engine_hint = QLabel(
             tr("引擎由你自行下载并自负其责，插件只按 UCCI 协议调用，不打包也不分发引擎"))
@@ -399,6 +420,7 @@ class ChessTab(QWidget):
         self.engine_hint.setProperty("tone", "muted")
         self.engine_hint.setVisible(False)
         ctrl.addWidget(self.engine_hint)
+        fit_button_width(self.builtin_button, self.external_button, minimum=86)
         self._sync_engine_buttons()
         root.addWidget(control)
 
@@ -536,9 +558,28 @@ class ChessTab(QWidget):
         apply_compact_button_style(
             self.external_button,
             variant="action" if external else "neutral")
+        fit_button_width(self.builtin_button, self.external_button, minimum=86)
         self.engine_path.setEnabled(external)
         self.browse_button.setEnabled(external)
         self.engine_hint.setVisible(external)
+        self.think_spin.setEnabled(True)
+
+    def _load_think_ms(self) -> int:
+        data = load_settings(self._settings_path())
+        value = data.get("think_ms", 1200)
+        try:
+            return max(200, min(10000, int(value)))
+        except (TypeError, ValueError):
+            return 1200
+
+    def _save_think_ms(self, value: int) -> None:
+        target = self._settings_path()
+        data = load_settings(target)
+        data["think_ms"] = int(value)
+        try:
+            save_settings(target, data)
+        except OSError:
+            logger.opt(exception=True).warning("[yysls_chess] 保存思考时间失败")
 
     def _browse_engine(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(
@@ -600,8 +641,10 @@ class ChessTab(QWidget):
                     tr("引擎启动失败：{error}").format(error=error), tone="danger")
                 return
         self._engine = engine
+        think_ms = int(self.think_spin.value())
         solver = solve_mate if engine is None else (lambda position, **kwargs: None)
-        fallback = best_move if engine is None else engine_fallback(engine)
+        fallback = (best_move if engine is None
+                    else engine_fallback(engine, movetime_ms=think_ms))
         self._generation += 1
         generation = self._generation
         self._auto = self.auto_button.isChecked()
@@ -613,6 +656,7 @@ class ChessTab(QWidget):
             place_moves=self._auto,
             solve=solver,
             fallback=fallback,
+            eval_budget=max(0.3, think_ms / 1000.0),
             should_pause=self._run_gate.is_set,
             on_state=lambda key: self._signals.state.emit(generation, key),
             on_board=lambda reading: self._signals.board.emit(generation, reading),
@@ -806,6 +850,7 @@ class ChessTab(QWidget):
         self.external_button.setEnabled(idle)
         self.engine_path.setEnabled(idle and self.external_button.isChecked())
         self.browse_button.setEnabled(idle and self.external_button.isChecked())
+        self.think_spin.setEnabled(idle)
         apply_execution_button_style(
             self.start_button, "run" if idle else "disabled")
         apply_execution_button_style(
