@@ -9,7 +9,7 @@ import cv2
 from loguru import logger
 from lvjiang.constants import PROJECT_ROOT
 from lvjiang.core.ocr.engine import OCREngine
-from lvjiang.core.paths import data_directory
+from lvjiang.core.paths import session_directory
 from lvjiang.i18n import tr
 from lvjiang.ui.widgets.button_styles import (
     apply_compact_button_style,
@@ -549,7 +549,7 @@ class ChessTab(QWidget):
             self._save_engine_path(path)
 
     def _settings_path(self) -> Path:
-        return settings_file(data_directory())
+        return settings_file(session_directory())
 
     def _load_engine_path(self) -> str:
         data = load_settings(self._settings_path())
