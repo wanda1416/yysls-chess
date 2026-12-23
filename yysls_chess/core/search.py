@@ -22,9 +22,10 @@ MATE = 100_000
 #: 达到这个分数即认为已证成杀棋；留出的余量要大于最大搜索深度。
 MATE_THRESHOLD = MATE - 1_000
 
-DEFAULT_MAX_PLIES = 9
-DEFAULT_TIME_BUDGET = 3.0
-DEFAULT_NODE_BUDGET = 600_000
+DEFAULT_MAX_PLIES = 11
+#: 实测 5 步将死（9 个半步）要十几秒，预算给低了会直接漏解。
+DEFAULT_TIME_BUDGET = 20.0
+DEFAULT_NODE_BUDGET = 2_000_000
 #: 每多少节点检查一次时间，避免每节点都读时钟。
 _BUDGET_CHECK_STRIDE = 1024
 

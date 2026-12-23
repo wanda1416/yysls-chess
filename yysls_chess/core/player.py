@@ -40,9 +40,9 @@ TAP_GAP = 0.35
 SETTLE_TIMEOUT = 1.6
 #: 等待盘面变化时的轮询间隔。
 SETTLE_POLL = 0.15
-#: 求解默认深度与预算。
-SOLVE_MAX_PLIES = 9
-SOLVE_TIME_BUDGET = 3.0
+#: 求解默认深度与预算：实测将死到 5 步（9 个半步）需要十几秒，浅预算会直接漏解。
+SOLVE_MAX_PLIES = 11
+SOLVE_TIME_BUDGET = 15.0
 
 
 @dataclass(frozen=True)

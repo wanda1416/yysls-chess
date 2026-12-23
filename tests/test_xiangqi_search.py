@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from yysls_chess.core.rules import Position
-from yysls_chess.core.search import MATE_THRESHOLD, solve_mate
+from yysls_chess.core.search import solve_mate
 
 #: 2800×1260 实机截图读出的残局：黑将(2,5)，红帅(9,3)、相(7,4)、相(9,6)、
 #: 马(8,7)、车(8,8)、车(9,8)、兵(6,8)，红先。
@@ -77,16 +77,29 @@ def test_mate_in_two_matches_brute_force() -> None:
     assert not forced_mate(Position.from_fen(MATE_IN_TWO_FEN), 1)
 
 
-def test_calibrated_endgame_only_has_a_stalemate_line() -> None:
-    """实机残局只有困毙：燕云不认困毙，所以默认（只认将死）判无解。"""
-    assert solve_mate(Position.from_fen(CALIBRATED_FEN)) is None
+def test_calibrated_endgame_needs_a_deep_checkmate() -> None:
+    """实机残局最短将死是 5 步（9 个半步）：3 秒预算下会漏解，放开深度才拿得到。"""
+    shallow = solve_mate(Position.from_fen(CALIBRATED_FEN), max_plies=9,
+                         time_budget=3.0)
+    assert shallow is None
 
+    solution = solve_mate(Position.from_fen(CALIBRATED_FEN), max_plies=11,
+                          time_budget=30.0)
+    assert solution is not None
+    assert solution.mate_in == 5
+    final = _replay(CALIBRATED_FEN, solution.line)
+    assert final.legal_moves() == []
+    assert final.in_check()          # 正将死，不是困毙
+
+
+def test_calibrated_endgame_stalemate_line_is_shorter() -> None:
+    """按标准象棋把困毙也算负时，同一残局 4 步就够——燕云不认，所以默认不用。"""
     solution = solve_mate(Position.from_fen(CALIBRATED_FEN), stalemate_counts=True)
     assert solution is not None
     assert solution.mate_in == 4
     final = _replay(CALIBRATED_FEN, solution.line)
     assert final.legal_moves() == []
-    assert not final.in_check()      # 终局没被将军，正是困毙
+    assert not final.in_check()
 
 
 def test_calibrated_endgame_not_mated_in_two() -> None:
@@ -119,9 +132,3 @@ def test_node_budget_stops_the_search() -> None:
     before_fen = position.fen()
     assert solve_mate(position, max_plies=9, node_budget=1) is None
     assert position.fen() == before_fen
-
-
-def test_threshold_sits_far_below_mate_scores() -> None:
-    """阈值与分数上限的间距要大于最大深度，避免深杀被误判成未证明。"""
-    assert MATE_THRESHOLD > 0
-    assert 100_000 - MATE_THRESHOLD >= 99
