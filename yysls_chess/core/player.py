@@ -30,6 +30,8 @@ from .vision import (
     board_present,
     build_position,
     color_of_piece,
+    next_round_point,
+    next_round_present,
     read_board,
 )
 
@@ -44,6 +46,18 @@ SETTLE_POLL = 0.15
 #: 求解默认深度与预算：实测将死到 5 步（9 个半步）需要十几秒，浅预算会直接漏解。
 SOLVE_MAX_PLIES = 11
 SOLVE_TIME_BUDGET = 15.0
+#: 自动下一局：等胜负面板弹出的上限、等新残局铺好的上限。
+NEXT_PANEL_TIMEOUT = 8.0
+NEXT_READY_TIMEOUT = 15.0
+#: 点完「再来一局」后的轮询间隔与换局安定时间（躲开切场景的中间帧）。
+NEXT_POLL = 0.25
+NEXT_SETTLE = 0.8
+#: 本局结局 → 还要继续下一局时上报的状态键（非终局，界面不能当收尾处理）。
+_ROUND_STATES = {
+    "won": "round_won",
+    "lost": "round_lost",
+    "finished": "round_finished",
+}
 
 
 @dataclass(frozen=True)
@@ -89,6 +103,13 @@ class ChessPlayer:
         on_error: Callable[[Exception], None] | None = None,
         on_failure_frame: Callable[[np.ndarray, str], None] | None = None,
         should_pause: Callable[[], bool] | None = None,
+        auto_next: bool = False,
+        next_limit: int = 0,
+        next_present: Callable[[np.ndarray], bool] = next_round_present,
+        next_point: Callable[[int, int], tuple[int, int]] = next_round_point,
+        next_timeout: float = NEXT_PANEL_TIMEOUT,
+        next_ready_timeout: float = NEXT_READY_TIMEOUT,
+        on_round: Callable[[int], None] | None = None,
         interval: float = DEFAULT_INTERVAL,
         tap_gap: float = TAP_GAP,
         settle_timeout: float = SETTLE_TIMEOUT,
@@ -117,6 +138,13 @@ class ChessPlayer:
         self._on_error = on_error
         self._on_failure_frame = on_failure_frame
         self._should_pause = should_pause
+        self._auto_next = auto_next
+        self._next_limit = max(0, int(next_limit))
+        self._next_present = next_present
+        self._next_point = next_point
+        self._next_timeout = next_timeout
+        self._next_ready_timeout = next_ready_timeout
+        self._on_round = on_round
         self._interval = interval
         self._tap_gap = tap_gap
         self._settle_timeout = settle_timeout
@@ -124,6 +152,7 @@ class ChessPlayer:
         self._position: Position | None = None
         self._last_fingerprint: str | None = None
         self._hint_hash: int | None = None
+        self._rounds = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -175,9 +204,9 @@ class ChessPlayer:
             return True
         if not self._present(frame, self._geometry):
             if self._position is not None:
-                # 已经开局后棋盘消失：吃将收局后的胜利面板、或对局被关掉。
-                self._emit("finished")
-                return False
+                # 已经开局后棋盘消失：吃将收局后的胜负面板、或对局被关掉。
+                done = self._finish_round(frame, "finished")
+                return True if done is None else done
             self._emit("not_in_game")
             return True
         try:
@@ -259,12 +288,18 @@ class ChessPlayer:
         self._notify_position()
         self._emit("placed" if piece_side(moved) == self._our_side
                    else "opponent_moved")
-        if not self._settle_result():
+        result = self._settle_result(frame)
+        if result is None:
+            return True
+        if not result:
             return False
         return self._decide(frame, reading)
 
-    def _settle_result(self) -> bool:
-        """按将位存亡判定胜负；燕云以吃掉将帅收局，困毙不会结束对局。"""
+    def _settle_result(self, frame: np.ndarray) -> bool | None:
+        """按将位存亡判定胜负；燕云以吃掉将帅收局，困毙不会结束对局。
+
+        返回 True 继续对局、False 结束循环、None 表示已经切到下一局。
+        """
         position = self._position
         if position is None:
             return True
@@ -278,12 +313,75 @@ class ChessPlayer:
             for piece in position.board
         )
         if not enemy_king:
-            self._emit("won")
-            return False
+            return self._finish_round(frame, "won")
         if not our_king:
-            self._emit("lost")
-            return False
+            return self._finish_round(frame, "lost")
         return True
+
+    def _finish_round(self, frame: np.ndarray, result: str) -> bool | None:
+        """一局收尾：开了自动下一局就去点右下角「再来一局」，否则结束循环。"""
+        self._rounds += 1
+        if not self._auto_next:
+            self._emit(result)
+            return False
+        if self._next_limit and self._rounds >= self._next_limit:
+            self._emit(result)
+            self._emit("limit_reached")
+            return False
+        self._emit(_ROUND_STATES[result])
+        if not self._wait_next_panel():
+            self._emit("next_timeout")
+            return False
+        width, height = frame.shape[1], frame.shape[0]
+        x, y = self._next_point(width, height)
+        self._emit("next_round")
+        self._tap(x, y)
+        if not self._wait_next_board():
+            self._emit("next_timeout")
+            return False
+        # 新残局的棋子、兵种与轮次全部重读，别把上一盘的局面带过去。
+        self._position = None
+        self._last_fingerprint = None
+        self._hint_hash = None
+        if self._on_round is not None:
+            self._on_round(self._rounds)
+        return None
+
+    def _wait_next_panel(self) -> bool:
+        """等胜负面板弹出：右下角出现浅色的「再来一局」按钮。"""
+        deadline = time.monotonic() + max(0.0, self._next_timeout)
+        while not self._stop.is_set():
+            frame = self._capture()
+            if frame is not None and self._next_present(frame):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            self._sleep(NEXT_POLL)
+        return False
+
+    def _wait_next_board(self) -> bool:
+        """等新残局铺好：面板收起、棋盘重新出现且连读两帧一致。"""
+        deadline = time.monotonic() + max(0.0, self._next_ready_timeout)
+        self._sleep(NEXT_SETTLE)
+        last = ""
+        while not self._stop.is_set():
+            frame = self._capture()
+            if frame is not None and not self._next_present(frame):
+                if self._present(frame, self._geometry):
+                    try:
+                        reading = self._read(frame, self._geometry)
+                    except Exception as error:  # noqa: BLE001
+                        self._error(error)
+                        return False
+                    self._notify_board(reading)
+                    fingerprint = reading.fingerprint()
+                    if fingerprint == last:
+                        return True
+                    last = fingerprint
+            if time.monotonic() >= deadline:
+                return False
+            self._sleep(NEXT_POLL)
+        return False
 
     def _diff_move(
         self, reading: BoardReading, position: Position
@@ -434,7 +532,8 @@ class ChessPlayer:
         self._notify_move(MoveRecord(source, target, piece))
         self._notify_position()
         self._emit("placed")
-        return self._settle_result()
+        result = self._settle_result(frame)
+        return True if result is None else result
 
     def _wait_arrival(self, source_sq: int, target_sq: int, color: int) -> bool:
         """等这步真正落到盘面上：起点空了、落点出现了我方该子。"""
@@ -515,6 +614,8 @@ def build_glyph_reader(ocr: object, geometry: BoardGeometry = DEFAULT_GEOMETRY) 
 
 __all__ = [
     "DEFAULT_INTERVAL",
+    "NEXT_PANEL_TIMEOUT",
+    "NEXT_READY_TIMEOUT",
     "SOLVE_MAX_PLIES",
     "SOLVE_TIME_BUDGET",
     "TAP_GAP",

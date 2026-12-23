@@ -69,6 +69,12 @@ LINE_CONTRAST = 6.0
 #: 9 竖 10 横共 19 条线里成立几条才认为停在棋盘上（实机 18~19 条）。
 PRESENT_MIN_LINES = 16
 
+#: 胜负面板右下角「再来一局」按钮的中心与尺寸，按画面宽高归一化（实机 2800×1260 实测）。
+NEXT_BUTTON_CENTER = (2225 / 2800, 1136 / 1260)
+NEXT_BUTTON_SIZE = (301 / 2800, 84 / 1260)
+#: 面板按钮是浅色长条：实测亮度均值 221，对局中同一块只有 30，取中间值。
+NEXT_BUTTON_MIN_MEAN = 140.0
+
 #: 字形 → 兵种；覆盖繁简与常见异体写法。
 _TEXT_TO_KIND = {
     "帅": KING, "將": KING, "将": KING, "帥": KING,
@@ -209,6 +215,34 @@ def board_present(frame: np.ndarray, geometry: BoardGeometry = DEFAULT_GEOMETRY)
                           window, gap, vertical=False) >= LINE_CONTRAST:
             hits += 1
     return hits >= PRESENT_MIN_LINES
+
+
+def next_round_point(width: int, height: int) -> tuple[int, int]:
+    """胜负面板「再来一局」的点击坐标。"""
+    return (
+        int(round(width * NEXT_BUTTON_CENTER[0])),
+        int(round(height * NEXT_BUTTON_CENTER[1])),
+    )
+
+
+def next_round_present(frame: np.ndarray) -> bool:
+    """胜负面板是否已经弹出：右下角「再来一局」按钮是一块浅色长条。
+
+    对局中同一块区域是深色棋盘底（实测亮度 30），面板弹出后来到 220 左右，
+    因此只看这一块的平均灰度就能分清，不必上 OCR。
+    """
+    height, width = frame.shape[:2]
+    if height < 64 or width < 64:
+        return False
+    center_x, center_y = next_round_point(width, height)
+    half_w = max(4, int(round(width * NEXT_BUTTON_SIZE[0] / 2)))
+    half_h = max(3, int(round(height * NEXT_BUTTON_SIZE[1] / 2)))
+    patch = cv2.cvtColor(
+        frame[max(0, center_y - half_h):center_y + half_h,
+              max(0, center_x - half_w):center_x + half_w],
+        cv2.COLOR_BGR2GRAY,
+    )
+    return patch.size > 0 and float(patch.mean()) >= NEXT_BUTTON_MIN_MEAN
 
 
 def _line_contrast(gray: np.ndarray, position: int, start: int, stop: int,
@@ -376,6 +410,8 @@ __all__ = [
     "build_position",
     "color_of_piece",
     "kind_from_text",
+    "next_round_point",
+    "next_round_present",
     "read_board",
     "side_of_color",
 ]

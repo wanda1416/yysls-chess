@@ -172,6 +172,12 @@ def _badge_meta(key: str) -> tuple[str, str]:
         "waiting_opponent": (tr("等待对方"), "info"),
         "won": (tr("已获胜"), "success"),
         "lost": (tr("已失败"), "warning"),
+        "round_won": (tr("本局获胜"), "success"),
+        "round_lost": (tr("本局失败"), "warning"),
+        "round_finished": (tr("本局结束"), "idle"),
+        "next_round": (tr("进入下一局…"), "info"),
+        "limit_reached": (tr("已达局数上限"), "idle"),
+        "next_timeout": (tr("没等到下一局"), "warning"),
         "finished": (tr("已结束"), "idle"),
         "paused": (tr("已暂停"), "idle"),
         "blocked": (tr("已自动暂停"), "warning"),
@@ -198,6 +204,12 @@ def _status_message(key: str) -> str:
         "finished": tr("对局已结束"),
         "won": tr("吃掉将帅，本局获胜"),
         "lost": tr("我方帅被吃掉"),
+        "round_won": tr("本局获胜，准备下一局"),
+        "round_lost": tr("本局失败，准备下一局"),
+        "round_finished": tr("本局结束，准备下一局"),
+        "next_round": tr("已点「再来一局」，等待新残局"),
+        "limit_reached": tr("已达本轮的局数上限，已停止"),
+        "next_timeout": tr("没点成「再来一局」：没等到胜负面板或新残局，请人工确认"),
     }
     return mapping.get(key, "")
 
@@ -322,6 +334,7 @@ class _ChessSignals(QObject):
     solution = pyqtSignal(int, object)
     fallback = pyqtSignal(int, object, int)
     error = pyqtSignal(int, object)
+    round = pyqtSignal(int, int)
 
 
 class ChessTab(QWidget):
@@ -337,6 +350,7 @@ class ChessTab(QWidget):
         self._running = False
         self._paused = False
         self._auto = False
+        self._rounds = 0
         self._board: tuple[int, ...] = tuple(0 for _ in range(_LINES * _RANKS))
         self._solution: MateSolution | None = None
         self._last_move: tuple[int, int] | None = None
@@ -355,6 +369,7 @@ class ChessTab(QWidget):
         self._signals.solution.connect(self._on_solution)
         self._signals.fallback.connect(self._on_fallback)
         self._signals.error.connect(self._on_error)
+        self._signals.round.connect(self._on_round)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -437,6 +452,30 @@ class ChessTab(QWidget):
         options.addWidget(self.auto_button)
         options.addStretch(1)
         left.addLayout(options)
+
+        # 自动下一局：一局结束后点胜负面板右下角的「再来一局」，走满上限就停。
+        next_row = QHBoxLayout()
+        next_row.setSpacing(6)
+        self.auto_next_button = QPushButton(tr("自动下一局"))
+        self.auto_next_button.setCheckable(True)
+        self.auto_next_button.setToolTip(
+            tr("一局结束后自动点右下角的「再来一局」；走满设定局数就停"))
+        self.auto_next_button.setChecked(
+            bool(load_settings(self._settings_path()).get("auto_next")))
+        self.auto_next_button.toggled.connect(self._sync_next_buttons)
+        next_row.addWidget(self.auto_next_button)
+        self.limit_spin = QSpinBox()
+        self.limit_spin.setRange(1, 99)
+        self.limit_spin.setFixedWidth(72)
+        self.limit_spin.setSuffix(" " + tr("局"))
+        self.limit_spin.setValue(self._load_next_limit())
+        self.limit_spin.setToolTip(tr("这一轮最多走多少局；到上限就停手，避免无限刷"))
+        self.limit_spin.valueChanged.connect(self._save_next_limit)
+        next_row.addWidget(self.limit_spin)
+        next_row.addStretch(1)
+        left.addLayout(next_row)
+        self._sync_next_buttons()
+        fit_button_width(self.auto_next_button, minimum=78)
 
         engine_row = QHBoxLayout()
         engine_row.setSpacing(6)
@@ -637,6 +676,23 @@ class ChessTab(QWidget):
         self.download_link.setVisible(external)
         self._update_setting("engine_mode", external)
 
+    def _sync_next_buttons(self, *_args) -> None:
+        enabled = self.auto_next_button.isChecked()
+        apply_compact_button_style(
+            self.auto_next_button, variant="action" if enabled else "neutral")
+        self.limit_spin.setEnabled(enabled and not self._running)
+        self._update_setting("auto_next", enabled)
+
+    def _load_next_limit(self) -> int:
+        value = load_settings(self._settings_path()).get("next_limit", 10)
+        try:
+            return max(1, min(99, int(value)))
+        except (TypeError, ValueError):
+            return 10
+
+    def _save_next_limit(self, value: int) -> None:
+        self._update_setting("next_limit", int(value))
+
     def _load_think_ms(self) -> int:
         data = load_settings(self._settings_path())
         value = data.get("think_ms", 1200)
@@ -738,11 +794,15 @@ class ChessTab(QWidget):
                 generation, move, score),
             on_error=lambda error: self._signals.error.emit(generation, error),
             on_failure_frame=self._save_failure_frame,
+            auto_next=self.auto_next_button.isChecked(),
+            next_limit=int(self.limit_spin.value()),
+            on_round=lambda rounds: self._signals.round.emit(generation, rounds),
         )
         self._target_id = target.id
         self._player = player
         self._run_gate.clear()
         self._paused = False
+        self._rounds = 0
         self._solution = None
         self._last_move = None
         self._board = tuple(0 for _ in range(_LINES * _RANKS))
@@ -770,6 +830,7 @@ class ChessTab(QWidget):
             return
         self._paused = False
         self._stop_player()
+        self._rounds = 0
         self._board = tuple(0 for _ in range(_LINES * _RANKS))
         self._solution = None
         self._last_move = None
@@ -801,17 +862,27 @@ class ChessTab(QWidget):
     def _on_state(self, generation: int, key: str) -> None:
         if not self._alive or generation != self._generation:
             return
-        if key in {"paused", "place_failed", "blocked", "finished", "won", "lost"}:
+        if key in {"paused", "place_failed", "blocked", "finished", "won", "lost",
+                   "limit_reached", "next_timeout"}:
             # 循环自己收尾（将死、失败、被宿主任务打断）：不是用户暂停，
             # 因此不能把 _paused 留着，否则「结束」会在对局结束后仍然可点。
             self._player = None
             self._paused = False
             self._set_running(False)
         self._set_badge(key)
+        if key == "next_round":
+            # 换局了：上一盘的末手高亮与解法都不能留到新残局上。
+            self._solution = None
+            self._last_move = None
+            self.board_view.set_board(self._board, None)
+            self.next_move.setText(tr("等待识别"))
+            self.next_meta.setText("")
+            self.line_label.setText(tr("尚未求解"))
         message = _status_message(key)
         if message:
-            tone = ("info" if key in {"finished", "won"} else
-                    "danger" if key == "capture_failed" else "warning")
+            tone = ("info" if key in {"finished", "won", "round_won", "round_finished",
+                                      "next_round", "limit_reached"}
+                    else "danger" if key == "capture_failed" else "warning")
             self._show_notice(message, tone=tone)
         elif key in {"scanning", "solving", "placing", "placed", "settling"}:
             self._hide_notice()
@@ -880,6 +951,14 @@ class ChessTab(QWidget):
         self._set_badge("error")
         self._show_notice(tr("识别失败：{error}").format(error=error), tone="danger")
 
+    def _on_round(self, generation: int, rounds: object) -> None:
+        if not self._alive or generation != self._generation:
+            return
+        if not isinstance(rounds, int):
+            return
+        self._rounds = rounds
+        self._refresh_stats()
+
     def _format_solution(self, solution: MateSolution) -> tuple[str, str, str]:
         """把主变拆成（概要, 第一手, 后续着法）；第一手要单独放大显示。"""
         position = Position(self._board)
@@ -932,6 +1011,8 @@ class ChessTab(QWidget):
         self.builtin_button.setEnabled(idle)
         self.external_button.setEnabled(idle)
         self.engine_box.setEnabled(idle)
+        self.auto_next_button.setEnabled(idle)
+        self.limit_spin.setEnabled(idle and self.auto_next_button.isChecked())
         apply_execution_button_style(
             self.start_button, "run" if idle else "disabled")
         apply_execution_button_style(
@@ -970,6 +1051,9 @@ class ChessTab(QWidget):
             parts.append(tr("画面：红 {red} / 黑 {black}").format(
                 red=self._reading.count(COLOR_RED),
                 black=self._reading.count(COLOR_BLACK)))
+        if self.auto_next_button.isChecked():
+            parts.append(tr("本轮 {done}/{limit} 局").format(
+                done=self._rounds, limit=self.limit_spin.value()))
         self.stats_label.setText(" · ".join(parts))
 
     # ─── 生命周期 ─────────────────────────────────────

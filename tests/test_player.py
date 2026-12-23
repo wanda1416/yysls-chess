@@ -4,7 +4,17 @@ from __future__ import annotations
 import numpy as np
 
 from yysls_chess.core.player import ChessPlayer
-from yysls_chess.core.rules import CHARIOT, RED, Position, make_piece, square
+from yysls_chess.core.rules import (
+    BLACK,
+    CHARIOT,
+    KING,
+    RED,
+    Position,
+    make_piece,
+    piece_kind,
+    piece_side,
+    square,
+)
 from yysls_chess.core.vision import (
     COLOR_EMPTY,
     DEFAULT_GEOMETRY,
@@ -21,6 +31,10 @@ MATE_IN_ONE_FEN = "4k4/3P1P3/9/9/9/R8/9/9/9/3K5 r"
 MATE_IN_TWO_FEN = "3k5/9/R8/9/9/R8/9/9/9/5K3 r"
 #: 只剩两个将，红方走不出杀。
 NO_MATE_FEN = "9/4k4/9/9/9/9/9/9/9/3K5 r"
+#: 自动下一局后点出来的新残局。
+NEXT_FEN = "4k4/3P1P3/9/9/9/R8/9/9/9/3K5 r"
+#: 「再来一局」按钮中心（实机 2800×1260 标定）。
+NEXT_POINT = (2225, 1136)
 
 
 def _square_at(x: int, y: int) -> int:
@@ -236,6 +250,120 @@ def test_board_gone_after_start_finishes_the_game() -> None:
     visible["value"] = False
     assert player._tick() is False
     assert "finished" in states
+
+
+class RoundsGame:
+    """假对局 + 胜负面板：点「再来一局」就换一盘新残局。"""
+
+    def __init__(self, position: Position) -> None:
+        self.game = FakeGame(position)
+        self.panel = False
+        self.panel_enabled = True
+        self.next_taps: list[tuple[int, int]] = []
+
+    def panel_open(self) -> bool:
+        return self.panel and self.panel_enabled
+
+    def reading(self) -> BoardReading:
+        return self.game.reading()
+
+    def tap(self, x: int, y: int) -> None:
+        if (x, y) == NEXT_POINT:
+            self.next_taps.append((x, y))
+            self.panel = False
+            self.game.position = Position.from_fen(NEXT_FEN)
+            return
+        self.game.tap(x, y)
+        self.panel = not self._both_kings_alive()
+
+    def _both_kings_alive(self) -> bool:
+        sides = {
+            piece_side(piece)
+            for piece in self.game.position.board
+            if piece and piece_kind(piece) == KING
+        }
+        return sides == {RED, BLACK}
+
+
+def _build_rounds(
+    position: Position,
+    *,
+    next_limit: int = 10,
+    next_timeout: float = 8.0,
+    place_moves: bool = True,
+):
+    fake = RoundsGame(position)
+    states: list[str] = []
+    rounds: list[int] = []
+    player = ChessPlayer(
+        capture=lambda: FRAME,
+        tap=fake.tap,
+        glyphs=FakeGlyphs(fake.game),
+        read=lambda frame, geometry: fake.reading(),
+        present=lambda frame, geometry: not fake.panel_open(),
+        next_present=lambda frame: fake.panel_open(),
+        next_point=lambda width, height: NEXT_POINT,
+        on_state=states.append,
+        on_round=rounds.append,
+        settle_timeout=0.0,
+        solve_plies=5,
+        solve_budget=5.0,
+        auto_next=True,
+        next_limit=next_limit,
+        next_timeout=next_timeout,
+        place_moves=place_moves,
+        sleep=lambda seconds: None,
+    )
+    return fake, player, states, rounds
+
+
+def test_auto_next_taps_play_again_and_starts_a_new_round() -> None:
+    """吃掉将帅后自动点右下角「再来一局」，新残局要重新整盘识别。"""
+    fake, player, states, rounds = _build_rounds(
+        Position.from_fen("4k4/9/9/9/9/9/9/9/4R4/4K4 r"))
+    assert player._tick() is True
+    assert "round_won" in states
+    assert "next_round" in states
+    assert fake.next_taps == [NEXT_POINT]
+    assert rounds == [1]
+    assert player.position is None           # 新残局还没重读
+
+    assert player._tick() is True            # 重读新残局，照常接着走
+    assert "ready" in states
+    assert player.position is not None
+
+
+def test_auto_next_stops_at_the_round_limit() -> None:
+    """局数上限挡住无限刷：走满就停，不再点面板。"""
+    fake, player, states, _rounds = _build_rounds(
+        Position.from_fen("4k4/9/9/9/9/9/9/9/4R4/4K4 r"), next_limit=1)
+    assert player._tick() is False
+    assert "won" in states
+    assert "limit_reached" in states
+    assert fake.next_taps == []
+
+
+def test_auto_next_gives_up_when_the_panel_never_shows() -> None:
+    """面板没弹出来就别乱点：报「没等到下一局」并停手。"""
+    fake, player, states, _rounds = _build_rounds(
+        Position.from_fen("4k4/9/9/9/9/9/9/9/4R4/4K4 r"), next_timeout=0.0)
+    fake.panel_enabled = False
+    assert player._tick() is False
+    assert "next_timeout" in states
+    assert fake.next_taps == []
+
+
+def test_auto_next_continues_after_a_panel_without_a_king_capture() -> None:
+    """只提示模式下用户自己赢了：棋盘先被面板盖住，也要能接着下一局。"""
+    fake, player, states, rounds = _build_rounds(
+        Position.from_fen(MATE_IN_TWO_FEN), place_moves=False)
+    assert player._tick() is True            # 建局面 + 给提示
+    assert "hint_ready" in states
+    fake.panel = True                        # 用户把对方将吃掉，面板盖住棋盘
+    assert player._tick() is True
+    assert "round_finished" in states
+    assert fake.next_taps == [NEXT_POINT]
+    assert rounds == [1]
 
 
 def test_external_engine_mode_plays_the_engine_move() -> None:

@@ -26,6 +26,8 @@ from yysls_chess.core.vision import (
     board_present,
     build_position,
     kind_from_text,
+    next_round_point,
+    next_round_present,
     read_board,
 )
 
@@ -121,6 +123,14 @@ def test_board_present_rejects_non_board_frames() -> None:
 def test_board_present_rejects_victory_overlay() -> None:
     """吃将后游戏盖上胜利面板，棋盘被遮住，必须判成不在棋盘页。"""
     assert not board_present(_frame("victory"))
+
+
+def test_next_round_button_is_found_on_the_result_panel_only() -> None:
+    """胜负面板右下角「再来一局」是浅色长条：面板上有，对局中同一块是深色。"""
+    assert next_round_present(_frame("victory"))
+    assert not next_round_present(_frame("chess_01"))
+    assert not next_round_present(_frame("chess_02"))
+    assert next_round_point(2800, 1260) == (2225, 1136)
 
 
 def test_fingerprints_distinguish_positions() -> None:
