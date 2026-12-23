@@ -17,7 +17,7 @@ from lvjiang.ui.widgets.button_styles import (
     fit_button_width,
 )
 from lvjiang.ui.widgets.theme import ThemeTokens, current_tokens, get_theme_manager
-from PyQt6.QtCore import QObject, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -193,13 +194,21 @@ def _status_message(key: str) -> str:
 
 
 class BoardView(QWidget):
-    """棋盘预览：画 9×10 棋盘、河界、九宫与双方棋子。"""
+    """棋盘预览：按可用空间等比绘制 9×10 棋盘，格子始终保持正方形。
+
+    底部还有按钮、解法与统计，所以这里只要求一个很小的最小尺寸：空间不够时棋盘先
+    缩，而不是把下面的内容顶出面板。
+    """
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._board: tuple[int, ...] = tuple(0 for _ in range(_LINES * _RANKS))
         self._last_move: tuple[int, int] | None = None
-        self.setMinimumSize(220, 240)
+        self.setMinimumSize(120, 132)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        return QSize(270, 300)
 
     def set_board(self, board: tuple[int, ...],
                   last_move: tuple[int, int] | None = None) -> None:
@@ -207,70 +216,76 @@ class BoardView(QWidget):
         self._last_move = last_move
         self.update()
 
+    def _layout(self) -> tuple[float, float, float]:
+        """返回（左边距, 上边距, 格距）：格子取正方形，整盘居中。"""
+        margin = 16.0
+        avail_w = max(40.0, self.width() - margin * 2)
+        avail_h = max(40.0, self.height() - margin * 2)
+        step = min(avail_w / (_LINES - 1), avail_h / (_RANKS - 1))
+        left = (self.width() - step * (_LINES - 1)) / 2
+        top = (self.height() - step * (_RANKS - 1)) / 2
+        return left, top, step
+
     def paintEvent(self, event):  # noqa: N802 - Qt API
         super().paintEvent(event)
         tokens = current_tokens()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(QRectF(0, 0, self.width(), self.height()),
+                         QColor(tokens.surface_alt))
 
-        width = self.width()
-        height = self.height()
-        margin = 18.0
-        step_x = (width - margin * 2) / (_LINES - 1)
-        step_y = (height - margin * 2) / (_RANKS - 1)
+        left, top, step = self._layout()
+        right = left + step * (_LINES - 1)
+        bottom = top + step * (_RANKS - 1)
 
-        painter.fillRect(QRectF(0, 0, width, height), QColor(tokens.surface_alt))
-        line_pen = QPen(QColor(tokens.border_strong), max(1.0, width / 420))
+        line_pen = QPen(QColor(tokens.border_strong), max(1.0, step / 40))
         painter.setPen(line_pen)
-
         for row in range(_RANKS):
-            y = margin + step_y * row
-            painter.drawLine(int(margin), int(y), int(width - margin), int(y))
+            y = top + step * row
+            painter.drawLine(int(left), int(y), int(right), int(y))
         for col in range(_LINES):
-            x = margin + step_x * col
+            x = left + step * col
             if col in (0, _LINES - 1):
-                painter.drawLine(int(x), int(margin), int(x), int(height - margin))
+                painter.drawLine(int(x), int(top), int(x), int(bottom))
                 continue
             # 中间竖线在河界断开
-            painter.drawLine(int(x), int(margin), int(x), int(margin + step_y * 4))
-            painter.drawLine(int(x), int(margin + step_y * 5),
-                             int(x), int(height - margin))
+            painter.drawLine(int(x), int(top), int(x), int(top + step * 4))
+            painter.drawLine(int(x), int(top + step * 5), int(x), int(bottom))
 
-        painter.setPen(QPen(QColor(tokens.border), max(1.0, width / 520)))
-        for top, bottom in ((0, 2), (7, 9)):
+        painter.setPen(QPen(QColor(tokens.border), max(1.0, step / 60)))
+        for top_row, bottom_row in ((0, 2), (7, 9)):
             painter.drawLine(
-                int(margin + step_x * 3), int(margin + step_y * top),
-                int(margin + step_x * 5), int(margin + step_y * bottom))
+                int(left + step * 3), int(top + step * top_row),
+                int(left + step * 5), int(top + step * bottom_row))
             painter.drawLine(
-                int(margin + step_x * 5), int(margin + step_y * top),
-                int(margin + step_x * 3), int(margin + step_y * bottom))
+                int(left + step * 5), int(top + step * top_row),
+                int(left + step * 3), int(top + step * bottom_row))
 
-        radius = min(step_x, step_y) * 0.40
+        radius = step * 0.40
         font = QFont(painter.font())
-        font.setPixelSize(max(9, int(radius * 1.25)))
+        font.setPixelSize(max(7, int(radius * 1.25)))
         font.setBold(True)
         painter.setFont(font)
         for index, piece in enumerate(self._board):
             if not piece:
                 continue
             row, col = divmod(index, _LINES)
-            cx = margin + step_x * col
-            cy = margin + step_y * row
-            fill = QColor("#f3efe4")
-            painter.setBrush(fill)
-            painter.setPen(QPen(QColor(tokens.border_strong), max(1.0, width / 400)))
+            cx = left + step * col
+            cy = top + step * row
+            painter.setBrush(QColor("#f3efe4"))
+            painter.setPen(QPen(QColor(tokens.border_strong), max(1.0, step / 40)))
             painter.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
-            glyph_color = QColor("#b3281f") if piece_side(piece) == 0 else QColor("#1c1b18")
-            painter.setPen(glyph_color)
+            painter.setPen(QColor("#b3281f") if piece_side(piece) == RED
+                           else QColor("#1c1b18"))
             painter.drawText(QRectF(cx - radius, cy - radius, radius * 2, radius * 2),
                              Qt.AlignmentFlag.AlignCenter, glyph_of(piece))
 
         if self._last_move is not None:
             row, col = divmod(self._last_move[1], _LINES)
-            cx = margin + step_x * col
-            cy = margin + step_y * row
+            cx = left + step * col
+            cy = top + step * row
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(tokens.accent), max(1.5, width / 160)))
+            painter.setPen(QPen(QColor(tokens.accent), max(1.5, step / 14)))
             painter.drawEllipse(QRectF(cx - radius * 1.15, cy - radius * 1.15,
                                        radius * 2.3, radius * 2.3))
 
