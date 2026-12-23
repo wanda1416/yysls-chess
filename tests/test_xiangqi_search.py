@@ -77,15 +77,16 @@ def test_mate_in_two_matches_brute_force() -> None:
     assert not forced_mate(Position.from_fen(MATE_IN_TWO_FEN), 1)
 
 
-def test_calibrated_endgame_is_mate_in_four() -> None:
-    """实机残局实测 4 步杀；主变回放后对方必须一步都走不了。"""
-    solution = solve_mate(Position.from_fen(CALIBRATED_FEN))
+def test_calibrated_endgame_only_has_a_stalemate_line() -> None:
+    """实机残局只有困毙：燕云不认困毙，所以默认（只认将死）判无解。"""
+    assert solve_mate(Position.from_fen(CALIBRATED_FEN)) is None
+
+    solution = solve_mate(Position.from_fen(CALIBRATED_FEN), stalemate_counts=True)
     assert solution is not None
     assert solution.mate_in == 4
-    assert solution.plies == 7
-    assert len(solution.line) == 7
     final = _replay(CALIBRATED_FEN, solution.line)
     assert final.legal_moves() == []
+    assert not final.in_check()      # 终局没被将军，正是困毙
 
 
 def test_calibrated_endgame_not_mated_in_two() -> None:
@@ -104,7 +105,7 @@ def test_solver_leaves_position_untouched() -> None:
     position = Position.from_fen(CALIBRATED_FEN)
     before_fen = position.fen()
     before_hash = position.hash
-    solution = solve_mate(position)
+    solution = solve_mate(position, stalemate_counts=True)
     assert solution is not None
     assert solution.nodes > 0
     assert solution.elapsed >= 0.0

@@ -398,11 +398,13 @@ class Position:
             return True
         return self.is_attacked(king, 1 - owner)
 
-    def pseudo_moves(self, side: int) -> list[tuple[int, int]]:
-        """不考虑自将的走法；吃将的着法不生成，碰上即说明对方已无着可应。
+    def pseudo_moves(self, side: int, *,
+                     allow_king_capture: bool = False) -> list[tuple[int, int]]:
+        """不考虑自将的走法。
 
-        搜索层需要「一步里同时拿到合法性与是否将军」，因此把它公开，让调用方
-        自己做一次 make/unmake，不必先 ``legal_moves`` 再重算。
+        默认不生成吃将的着法，碰上即说明对方已无着可应；``allow_king_capture``
+        打开后允许直接吃到对方将位——燕云的棋局以吃将收局，也允许对方走进被攻击
+        的格子，因此上层需要一个「能不能吃将」的查询。
         """
         board = self.board
         moves: list[tuple[int, int]] = []
@@ -419,7 +421,8 @@ class Position:
                         if not blocker:
                             append((sq, target))
                             continue
-                        if piece_side(blocker) != side and piece_kind(blocker) != KING:
+                        if piece_side(blocker) != side and (
+                                allow_king_capture or piece_kind(blocker) != KING):
                             append((sq, target))
                         break
             elif kind == CANNON:
@@ -434,8 +437,8 @@ class Position:
                             screen = True
                             continue
                         if blocker:
-                            if (piece_side(blocker) != side
-                                    and piece_kind(blocker) != KING):
+                            if piece_side(blocker) != side and (
+                                    allow_king_capture or piece_kind(blocker) != KING):
                                 append((sq, target))
                             break
             elif kind == HORSE:
@@ -444,7 +447,8 @@ class Position:
                         continue
                     blocker = board[target]
                     if blocker and (piece_side(blocker) == side
-                                    or piece_kind(blocker) == KING):
+                                    or (not allow_king_capture
+                                        and piece_kind(blocker) == KING)):
                         continue
                     append((sq, target))
             elif kind == ELEPHANT:
@@ -453,28 +457,32 @@ class Position:
                         continue
                     blocker = board[target]
                     if blocker and (piece_side(blocker) == side
-                                    or piece_kind(blocker) == KING):
+                                    or (not allow_king_capture
+                                        and piece_kind(blocker) == KING)):
                         continue
                     append((sq, target))
             elif kind == ADVISOR:
                 for target in _ADVISOR_STEPS[side][sq]:
                     blocker = board[target]
                     if blocker and (piece_side(blocker) == side
-                                    or piece_kind(blocker) == KING):
+                                    or (not allow_king_capture
+                                        and piece_kind(blocker) == KING)):
                         continue
                     append((sq, target))
             elif kind == KING:
                 for target in _KING_STEPS[side][sq]:
                     blocker = board[target]
                     if blocker and (piece_side(blocker) == side
-                                    or piece_kind(blocker) == KING):
+                                    or (not allow_king_capture
+                                        and piece_kind(blocker) == KING)):
                         continue
                     append((sq, target))
             else:
                 for target in _PAWN_STEPS[side][sq]:
                     blocker = board[target]
                     if blocker and (piece_side(blocker) == side
-                                    or piece_kind(blocker) == KING):
+                                    or (not allow_king_capture
+                                        and piece_kind(blocker) == KING)):
                         continue
                     append((sq, target))
         return moves

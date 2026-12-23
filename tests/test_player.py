@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 
 from yysls_chess.core.player import ChessPlayer
-from yysls_chess.core.rules import RED, Position, make_piece, square
+from yysls_chess.core.rules import CHARIOT, RED, Position, make_piece, square
 from yysls_chess.core.vision import (
     COLOR_EMPTY,
     DEFAULT_GEOMETRY,
@@ -104,19 +104,44 @@ def _build(position: Position, *, responsive: bool = True):
     return game, player, states, moves, solutions
 
 
-def test_places_mating_move_then_reports_win() -> None:
+def test_places_mating_move_then_waits() -> None:
     game, player, states, moves, solutions = _build(Position.from_fen(MATE_IN_ONE_FEN))
     assert player._tick() is True
+    assert "placing" in states and "placed" in states
     assert solutions and solutions[0].mate_in == 1
     assert len(game.taps) == 2
     assert len(game.moves) == 1
-
-    assert player._tick() is False          # 盘面确认后将死，收尾
-    assert "won" in states
-    assert len(moves) == 1
     first = solutions[0].line[0]
     assert moves[0].source == divmod(first[0], 9)
     assert moves[0].target == divmod(first[1], 9)
+
+    # 燕云不以困毙收局，将还在就继续等对手
+    assert player._tick() is True            # 落子后画面变了，先等稳定
+    assert "settling" in states
+    assert player._tick() is True
+    assert "waiting_opponent" in states
+
+
+def test_captures_the_general_to_finish() -> None:
+    """实测燕云以吃掉将帅收局，因此吃将优先于证明杀棋。"""
+    game, player, states, moves, _solutions = _build(
+        Position.from_fen("4k4/9/9/9/9/9/9/9/4R4/4K4 r"))
+    assert player._tick() is False
+    assert "won" in states
+    assert len(game.moves) == 1
+    assert len(moves) == 1
+    assert moves[0].target == (0, 4)
+
+
+def test_settles_instead_of_placing_a_second_move() -> None:
+    """实机踩过的坑：落子后画面还在变，不能据此再补一手。"""
+    game, player, states, _moves, _solutions = _build(
+        Position.from_fen(MATE_IN_TWO_FEN))
+    for _ in range(6):
+        assert player._tick() is True
+    assert len(game.taps) == 2               # 只点了首着那一对
+    assert "waiting_opponent" in states
+    assert "place_failed" not in states
 
 
 def test_place_failure_stops_the_loop() -> None:
@@ -132,34 +157,66 @@ def test_place_failure_stops_the_loop() -> None:
 def test_unexplained_change_triggers_resync() -> None:
     game, player, states, _moves, _solutions = _build(
         Position.from_fen(MATE_IN_TWO_FEN))
-    assert player._tick() is True            # 首轮：识别 + 两步杀首着
-    assert player._tick() is True            # 次轮：确认落子后轮到黑方
+    assert player._tick() is True            # 首轮：识别 + 落子
+    assert player._tick() is True            # 落子后画面变了，先等稳定
+    assert player._tick() is True            # 轮到黑方，只等待
     assert "waiting_opponent" in states
     assert len(game.taps) == 2
 
     # 凭空多出一枚红兵：不可能是单子位移
     game.position.board[square(4, 4)] = make_piece(RED, 7)
-    assert player._tick() is True
+    assert player._tick() is True            # 画面变了，先等稳定
+    assert "settling" in states
+    assert player._tick() is True            # 稳定后整盘重读
     assert "resync" in states
     assert player.position is not None
     assert player.position.at(4, 4) == make_piece(RED, 7)
     assert player.position.side == 1         # 重读后仍记得该黑方走
 
 
-def test_illegal_opponent_move_stops_the_loop() -> None:
+def test_opponent_illegal_move_is_accepted() -> None:
+    """实测对手会走进被控制的格子，插件按盘面认账而不是判错停手。"""
     game, player, states, _moves, _solutions = _build(
         Position.from_fen(MATE_IN_TWO_FEN))
+    assert player._tick() is True
     assert player._tick() is True
     assert player._tick() is True
     assert "waiting_opponent" in states
 
     game.tap_square(0, 3)                    # 黑将从 (0,3) 直接飞到宫外 (3,3)
     game.tap_square(3, 3)
-    assert player._tick() is False
-    assert "unexpected_move" in states
+    assert player._tick() is True            # 等画面稳定
+    assert player._tick() is False           # 认下这步，随即吃将收局
+    assert "opponent_moved" in states
+    assert "won" in states
+    assert player.position is not None
+    assert player.position.at(3, 3) == make_piece(RED, CHARIOT)   # 车吃掉了将
 
 
 def test_no_mate_stops_the_loop() -> None:
     _game, player, states, _moves, _solutions = _build(Position.from_fen(NO_MATE_FEN))
     assert player._tick() is False
     assert "no_mate" in states
+
+
+def test_board_gone_after_start_finishes_the_game() -> None:
+    """吃将后游戏会盖上胜利面板，棋盘消失即视为对局结束。"""
+    game = FakeGame(Position.from_fen(MATE_IN_TWO_FEN))
+    visible = {"value": True}
+    states: list[str] = []
+    player = ChessPlayer(
+        capture=lambda: FRAME,
+        tap=game.tap,
+        glyphs=FakeGlyphs(game),
+        read=lambda frame, geometry: game.reading(),
+        present=lambda frame, geometry: visible["value"],
+        on_state=states.append,
+        settle_timeout=0.0,
+        solve_plies=5,
+        solve_budget=5.0,
+        sleep=lambda seconds: None,
+    )
+    assert player._tick() is True
+    visible["value"] = False
+    assert player._tick() is False
+    assert "finished" in states

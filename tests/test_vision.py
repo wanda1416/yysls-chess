@@ -118,6 +118,11 @@ def test_board_present_rejects_non_board_frames() -> None:
     assert not board_present(np.zeros((1260, 2800, 3), dtype=np.uint8))
 
 
+def test_board_present_rejects_victory_overlay() -> None:
+    """吃将后游戏盖上胜利面板，棋盘被遮住，必须判成不在棋盘页。"""
+    assert not board_present(_frame("victory"))
+
+
 def test_fingerprints_distinguish_positions() -> None:
     first = read_board(_frame("chess_01")).fingerprint()
     second = read_board(_frame("chess_02")).fingerprint()

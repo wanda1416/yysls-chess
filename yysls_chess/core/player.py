@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .rules import RED, SQUARES, Position, piece_side
+from .rules import KING, RED, SQUARES, Position, piece_kind, piece_side
 from .search import MateSolution, solve_mate
 from .vision import (
     COLOR_BLACK,
@@ -109,7 +109,7 @@ class ChessPlayer:
         self._settle_timeout = settle_timeout
         self._sleep = sleep
         self._position: Position | None = None
-        self._pending: tuple[int, int] | None = None
+        self._last_fingerprint: str | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -160,6 +160,10 @@ class ChessPlayer:
             self._emit("capture_failed")
             return True
         if not self._present(frame, self._geometry):
+            if self._position is not None:
+                # 已经开局后棋盘消失：吃将收局后的胜利面板、或对局被关掉。
+                self._emit("finished")
+                return False
             self._emit("not_in_game")
             return True
         try:
@@ -169,6 +173,14 @@ class ChessPlayer:
             self._emit("paused")
             return False
         self._notify_board(reading)
+        fingerprint = reading.fingerprint()
+        if self._last_fingerprint is not None and fingerprint != self._last_fingerprint:
+            # 落子动画、选中高亮都会让盘面连续变化；拿中间帧建局面会把棋子读丢，
+            # 实机上正是这样把已经成杀的局面读成「还没走」，于是又补了一手。
+            self._last_fingerprint = fingerprint
+            self._emit("settling")
+            return True
+        self._last_fingerprint = fingerprint
 
         if self._position is None:
             return self._bootstrap(frame, reading)
@@ -219,33 +231,43 @@ class ChessPlayer:
             # 变化解释不通：整盘重读兵种，避免带着错误局面继续走。
             # 不清空 _position：重读要沿用它的轮次，静止盘面本身看不出该谁走。
             self._emit("resync")
-            self._pending = None
             return self._bootstrap(frame, reading)
 
         source = record.source[0] * 9 + record.source[1]
         target = record.target[0] * 9 + record.target[1]
-        if (source, target) not in position.legal_moves():
-            self._emit("unexpected_move")
-            self._report_failure(frame, f"{(record.source)}→{(record.target)} 不是合法着法")
-            return False
 
-        if self._pending is not None and (source, target) != self._pending:
-            self._emit("place_failed")
-            self._report_failure(
-                frame, f"落子未生效：期望 {self._pending}，实际 {(source, target)}")
-            return False
-
+        # 游戏本身是权威：实测对手会走进被我方控制的格子，按象棋规则属于非法着法，
+        # 但盘面就是这样变的。这里只认「单子位移」，不拿规则去否决它。
         moved = position.board[source]
         position.make((source, target))
-        self._pending = None
         self._notify_move(MoveRecord(record.source, record.target, moved))
         self._emit("placed" if piece_side(moved) == self._our_side
                    else "opponent_moved")
-
-        if position.is_mate():
-            self._emit("won" if position.side != self._our_side else "lost")
+        if not self._settle_result():
             return False
         return self._decide(frame, reading)
+
+    def _settle_result(self) -> bool:
+        """按将位存亡判定胜负；燕云以吃掉将帅收局，困毙不会结束对局。"""
+        position = self._position
+        if position is None:
+            return True
+        enemy = 1 - self._our_side
+        our_king = any(
+            piece and piece_side(piece) == self._our_side and piece_kind(piece) == KING
+            for piece in position.board
+        )
+        enemy_king = any(
+            piece and piece_side(piece) == enemy and piece_kind(piece) == KING
+            for piece in position.board
+        )
+        if not enemy_king:
+            self._emit("won")
+            return False
+        if not our_king:
+            self._emit("lost")
+            return False
+        return True
 
     def _diff_move(
         self, reading: BoardReading, position: Position
@@ -281,7 +303,31 @@ class ChessPlayer:
         if position.side != self._our_side:
             self._emit("waiting_opponent")
             return True
+        capture = self._king_capture_move()
+        if capture is not None:
+            # 实测燕云以吃将收局：能直接吃将就立即收，不再证明将死。
+            return self._place(frame, reading, capture, None)
         return self._solve_and_place(frame, reading)
+
+    def _king_capture_move(self) -> tuple[int, int] | None:
+        """找一步能直接吃到对方将帅的着法；找不到返回 None。"""
+        position = self._position
+        if position is None:
+            return None
+        side = position.side
+        enemy = 1 - side
+        king = position.kings[enemy]
+        if king < 0:
+            return None
+        for move in position.pseudo_moves(side, allow_king_capture=True):
+            if move[1] != king:
+                continue
+            position.make(move)
+            safe = not position.is_attacked(position.kings[side], enemy)
+            position.unmake()
+            if safe:
+                return move
+        return None
 
     def _solve_and_place(self, frame: np.ndarray, reading: BoardReading) -> bool:
         self._emit("solving")
@@ -307,11 +353,12 @@ class ChessPlayer:
         return self._place(frame, reading, solution.line[0], solution)
 
     def _place(self, frame: np.ndarray, reading: BoardReading, move: tuple[int, int],
-               solution: MateSolution) -> bool:
+               solution: MateSolution | None) -> bool:
         height = frame.shape[0]
         source = divmod(move[0], 9)
         target = divmod(move[1], 9)
-        before = reading.fingerprint()
+        piece = self._position.board[move[0]]
+        color = color_of_piece(piece)
         x0, y0 = self._geometry.point(source[0], source[1], height)
         x1, y1 = self._geometry.point(target[0], target[1], height)
         self._emit("placing")
@@ -320,27 +367,38 @@ class ChessPlayer:
         if self._stop.is_set():
             return False
         self._tap(x1, y1)
-        if not self._wait_change(before):
+        if not self._wait_arrival(move[0], move[1], color):
             self._emit("place_failed")
-            self._report_failure(
-                frame, f"{solution.mate_in} 步杀首着 {move} 点了没有反应")
+            note = (f"首着 {move} 点了没有反应" if solution is None
+                    else f"{solution.mate_in} 步杀首着 {move} 点了没有反应")
+            self._report_failure(frame, note)
             return False
-        self._pending = move
-        return True
+        # 我方这步已按「起点空、落点是我方该子」在盘面上确认，直接并入局面，
+        # 不必再等一次差分——实机上正是多等一帧，把动画当成了另一手棋。
+        self._position.make(move)
+        self._notify_move(MoveRecord(source, target, piece))
+        self._emit("placed")
+        return self._settle_result()
 
-    def _wait_change(self, before: str) -> bool:
-        """等盘面出现变化；期间把识别结果同步给界面。"""
+    def _wait_arrival(self, source_sq: int, target_sq: int, color: int) -> bool:
+        """等这步真正落到盘面上：起点空了、落点出现了我方该子。"""
+        source = divmod(source_sq, 9)
+        target = divmod(target_sq, 9)
         deadline = time.monotonic() + max(0.0, self._settle_timeout)
         while not self._stop.is_set():
             frame = self._capture()
             if frame is not None:
+                if not self._present(frame, self._geometry):
+                    # 吃将后游戏会盖上胜利面板，棋盘被遮住也算这步成功。
+                    return True
                 try:
                     reading = self._read(frame, self._geometry)
                 except Exception as error:  # noqa: BLE001
                     self._error(error)
                     return False
                 self._notify_board(reading)
-                if reading.fingerprint() != before:
+                if (reading.at(source[0], source[1]) == COLOR_EMPTY
+                        and reading.at(target[0], target[1]) == color):
                     return True
             if time.monotonic() >= deadline:
                 return False

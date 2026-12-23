@@ -63,12 +63,14 @@ class MateSolver:
         max_plies: int = DEFAULT_MAX_PLIES,
         time_budget: float = DEFAULT_TIME_BUDGET,
         node_budget: int = DEFAULT_NODE_BUDGET,
+        stalemate_counts: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._position = position
         self._max_plies = max(1, max_plies)
         self._time_budget = max(0.0, time_budget)
         self._node_budget = max(1, node_budget)
+        self._stalemate_counts = stalemate_counts
         self._clock = clock
         self._tt: dict[tuple[int, int], _Entry] = {}
         self._nodes = 0
@@ -116,7 +118,11 @@ class MateSolver:
 
         moves = self._legal_moves_with_check()
         if not moves:
-            return -(MATE - ply)          # 无着可走即负，将死与困毙同判
+            # 默认只认将死：燕云棋局实测不认困毙，被「闷死」的一方照样能走子，
+            # 因此困毙要按「没杀成」处理，由调用方另找将死的路线。
+            if self._stalemate_counts or position.in_check():
+                return -(MATE - ply)
+            return 0
         if depth <= 0:
             return 0
 
@@ -211,14 +217,16 @@ def solve_mate(
     max_plies: int = DEFAULT_MAX_PLIES,
     time_budget: float = DEFAULT_TIME_BUDGET,
     node_budget: int = DEFAULT_NODE_BUDGET,
+    stalemate_counts: bool = False,
     clock: Callable[[], float] = time.monotonic,
 ) -> MateSolution | None:
-    """便捷入口：为一行棋方证明杀棋。"""
+    """便捷入口：为一行棋方证明将死。"""
     return MateSolver(
         position,
         max_plies=max_plies,
         time_budget=time_budget,
         node_budget=node_budget,
+        stalemate_counts=stalemate_counts,
         clock=clock,
     ).solve()
 
