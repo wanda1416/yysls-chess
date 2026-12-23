@@ -1,9 +1,63 @@
-"""残局助手页签：先装配目标连接状态与占位提示，求解链路随后续模块接入。"""
+"""残局助手页签：开始 / 暂停 / 结束，只提示或自动落子，实时预览识别的棋盘与解法。"""
 from __future__ import annotations
 
+import threading
+import time
+
+import cv2
+from loguru import logger
+from lvjiang.constants import PROJECT_ROOT
+from lvjiang.core.ocr.engine import OCREngine
 from lvjiang.i18n import tr
-from lvjiang.ui.widgets.theme import ThemeTokens
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from lvjiang.ui.widgets.button_styles import (
+    apply_compact_button_style,
+    apply_execution_button_style,
+    fit_button_width,
+)
+from lvjiang.ui.widgets.theme import ThemeTokens, current_tokens, get_theme_manager
+from PyQt6.QtCore import QObject, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtWidgets import (
+    QButtonGroup,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..core.player import ChessPlayer, MoveRecord, build_glyph_reader
+from ..core.rules import (
+    ADVISOR,
+    BLACK,
+    CANNON,
+    CHARIOT,
+    ELEPHANT,
+    HORSE,
+    KING,
+    PAWN,
+    RED,
+    Position,
+    piece_kind,
+    piece_side,
+)
+from ..core.search import MateSolution
+from ..core.vision import COLOR_BLACK, COLOR_RED, BoardReading
+
+#: 棋子字形不跟主题走：红黑双方的字本身就是棋盘信息。
+_RED_GLYPHS = {KING: "帅", ADVISOR: "仕", ELEPHANT: "相",
+               HORSE: "马", CHARIOT: "车", CANNON: "炮", PAWN: "兵"}
+_BLACK_GLYPHS = {KING: "将", ADVISOR: "士", ELEPHANT: "象",
+                 HORSE: "马", CHARIOT: "车", CANNON: "炮", PAWN: "卒"}
+_LINES = 9
+_RANKS = 10
+
+
+def glyph_of(piece: int) -> str:
+    """棋子 → 盘面字形。"""
+    table = _RED_GLYPHS if piece_side(piece) == RED else _BLACK_GLYPHS
+    return table.get(piece_kind(piece), "?")
 
 
 def chess_stylesheet(t: ThemeTokens) -> str:
@@ -19,6 +73,37 @@ QLabel[chessTitle="true"] {{
     font-size: 13px;
     font-weight: 600;
 }}
+QLabel[chessBadge="true"] {{
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QLabel[chessBadge="true"][chessTone="idle"] {{
+    background-color: {t.surface_alt};
+    color: {t.text_muted};
+    border: 1px solid {t.border};
+}}
+QLabel[chessBadge="true"][chessTone="info"] {{
+    background-color: {t.info_surface};
+    color: {t.info};
+    border: 1px solid {t.info};
+}}
+QLabel[chessBadge="true"][chessTone="success"] {{
+    background-color: {t.success_surface};
+    color: {t.success};
+    border: 1px solid {t.success};
+}}
+QLabel[chessBadge="true"][chessTone="warning"] {{
+    background-color: {t.warning_surface};
+    color: {t.warning};
+    border: 1px solid {t.warning};
+}}
+QLabel[chessBadge="true"][chessTone="danger"] {{
+    background-color: {t.danger_surface};
+    color: {t.danger};
+    border: 1px solid {t.danger};
+}}
 QLabel[chessDot="true"][chessTone="success"] {{ color: {t.success}; font-size: 11px; }}
 QLabel[chessDot="true"][chessTone="warning"] {{ color: {t.warning}; font-size: 11px; }}
 QLabel[chessDot="true"][chessTone="idle"] {{ color: {t.text_disabled}; font-size: 11px; }}
@@ -27,7 +112,22 @@ QFrame[chessNotice="true"][chessTone="info"] {{
     background-color: {t.info_surface};
     border: 1px solid {t.info};
 }}
+QFrame[chessNotice="true"][chessTone="warning"] {{
+    background-color: {t.warning_surface};
+    border: 1px solid {t.warning};
+}}
+QFrame[chessNotice="true"][chessTone="danger"] {{
+    background-color: {t.danger_surface};
+    border: 1px solid {t.danger};
+}}
 QLabel[chessNoticeText="true"][chessTone="info"] {{ color: {t.info}; font-size: 12px; }}
+QLabel[chessNoticeText="true"][chessTone="warning"] {{ color: {t.warning}; font-size: 12px; }}
+QLabel[chessNoticeText="true"][chessTone="danger"] {{ color: {t.danger}; font-size: 12px; }}
+QLabel[chessLine="true"] {{
+    color: {t.text};
+    font-family: "Consolas", "Menlo", monospace;
+    font-size: 12px;
+}}
 """
 
 
@@ -39,23 +139,178 @@ def _repolish(*widgets: QWidget) -> None:
             style.polish(widget)
 
 
+def _badge_meta(key: str) -> tuple[str, str]:
+    mapping = {
+        "idle": (tr("未开始"), "idle"),
+        "scanning": (tr("扫描棋盘…"), "info"),
+        "ready": (tr("已识别盘面"), "success"),
+        "solving": (tr("求解中…"), "info"),
+        "hint_ready": (tr("解法已就绪"), "success"),
+        "placing": (tr("落子中…"), "info"),
+        "placed": (tr("已落子"), "success"),
+        "settling": (tr("画面变化中"), "info"),
+        "waiting_opponent": (tr("等待对方"), "info"),
+        "won": (tr("已获胜"), "success"),
+        "lost": (tr("已失败"), "warning"),
+        "finished": (tr("已结束"), "idle"),
+        "paused": (tr("已暂停"), "idle"),
+        "blocked": (tr("已自动暂停"), "warning"),
+        "not_in_game": (tr("未进入棋局"), "warning"),
+        "no_mate": (tr("未找到将死"), "warning"),
+        "unknown_piece": (tr("兵种认不出"), "warning"),
+        "place_failed": (tr("落子失败"), "warning"),
+        "capture_failed": (tr("截图失败"), "danger"),
+        "error": (tr("出错"), "danger"),
+    }
+    return mapping.get(key, (tr("未开始"), "idle"))
+
+
+def _status_message(key: str) -> str:
+    mapping = {
+        "blocked": tr("任务运行中，已自动暂停"),
+        "not_in_game": tr("未识别到棋盘：请先进入棋局"),
+        "no_mate": tr("没有搜到将死：可以换个思路，或在不换线的情况下继续走"),
+        "unknown_piece": tr("有棋子的兵种认不出：请让棋盘完整可见后重试"),
+        "place_failed": tr("落子没有生效：已停手，请人工确认盘面"),
+        "capture_failed": tr("截图失败：请确认设备已连接且游戏在前台"),
+        "finished": tr("对局已结束"),
+        "won": tr("吃掉将帅，本局获胜"),
+        "lost": tr("我方帅被吃掉"),
+    }
+    return mapping.get(key, "")
+
+
+class BoardView(QWidget):
+    """棋盘预览：画 9×10 棋盘、河界、九宫与双方棋子。"""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._board: tuple[int, ...] = tuple(0 for _ in range(_LINES * _RANKS))
+        self._last_move: tuple[int, int] | None = None
+        self.setMinimumSize(220, 240)
+
+    def set_board(self, board: tuple[int, ...],
+                  last_move: tuple[int, int] | None = None) -> None:
+        self._board = board
+        self._last_move = last_move
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt API
+        super().paintEvent(event)
+        tokens = current_tokens()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        width = self.width()
+        height = self.height()
+        margin = 18.0
+        step_x = (width - margin * 2) / (_LINES - 1)
+        step_y = (height - margin * 2) / (_RANKS - 1)
+
+        painter.fillRect(QRectF(0, 0, width, height), QColor(tokens.surface_alt))
+        line_pen = QPen(QColor(tokens.border_strong), max(1.0, width / 420))
+        painter.setPen(line_pen)
+
+        for row in range(_RANKS):
+            y = margin + step_y * row
+            painter.drawLine(int(margin), int(y), int(width - margin), int(y))
+        for col in range(_LINES):
+            x = margin + step_x * col
+            if col in (0, _LINES - 1):
+                painter.drawLine(int(x), int(margin), int(x), int(height - margin))
+                continue
+            # 中间竖线在河界断开
+            painter.drawLine(int(x), int(margin), int(x), int(margin + step_y * 4))
+            painter.drawLine(int(x), int(margin + step_y * 5),
+                             int(x), int(height - margin))
+
+        painter.setPen(QPen(QColor(tokens.border), max(1.0, width / 520)))
+        for top, bottom in ((0, 2), (7, 9)):
+            painter.drawLine(
+                int(margin + step_x * 3), int(margin + step_y * top),
+                int(margin + step_x * 5), int(margin + step_y * bottom))
+            painter.drawLine(
+                int(margin + step_x * 5), int(margin + step_y * top),
+                int(margin + step_x * 3), int(margin + step_y * bottom))
+
+        radius = min(step_x, step_y) * 0.40
+        font = QFont(painter.font())
+        font.setPixelSize(max(9, int(radius * 1.25)))
+        font.setBold(True)
+        painter.setFont(font)
+        for index, piece in enumerate(self._board):
+            if not piece:
+                continue
+            row, col = divmod(index, _LINES)
+            cx = margin + step_x * col
+            cy = margin + step_y * row
+            fill = QColor("#f3efe4")
+            painter.setBrush(fill)
+            painter.setPen(QPen(QColor(tokens.border_strong), max(1.0, width / 400)))
+            painter.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
+            glyph_color = QColor("#b3281f") if piece_side(piece) == 0 else QColor("#1c1b18")
+            painter.setPen(glyph_color)
+            painter.drawText(QRectF(cx - radius, cy - radius, radius * 2, radius * 2),
+                             Qt.AlignmentFlag.AlignCenter, glyph_of(piece))
+
+        if self._last_move is not None:
+            row, col = divmod(self._last_move[1], _LINES)
+            cx = margin + step_x * col
+            cy = margin + step_y * row
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(tokens.accent), max(1.5, width / 160)))
+            painter.drawEllipse(QRectF(cx - radius * 1.15, cy - radius * 1.15,
+                                       radius * 2.3, radius * 2.3))
+
+
+class _ChessSignals(QObject):
+    state = pyqtSignal(int, str)
+    board = pyqtSignal(int, object)
+    position = pyqtSignal(int, object)
+    move = pyqtSignal(int, object)
+    solution = pyqtSignal(int, object)
+    error = pyqtSignal(int, object)
+
+
 class ChessTab(QWidget):
-    """控制器占位：只负责展示目标连接状态，识别与求解接入后由这里驱动对局。"""
+    """控制器：开始 / 暂停 / 结束，运行期实时展示盘面与解法。"""
 
     def __init__(self, host):
         super().__init__(host)
         self._host = host
+        self._ocr: OCREngine | None = None
+        self._player: ChessPlayer | None = None
+        self._generation = 0
+        self._target_id = ""
+        self._running = False
+        self._paused = False
+        self._auto = False
+        self._board: tuple[int, ...] = tuple(0 for _ in range(_LINES * _RANKS))
+        self._solution: MateSolution | None = None
+        self._last_move: tuple[int, int] | None = None
+        self._reading: BoardReading | None = None
+        self._run_gate = threading.Event()
+        self._unsubscribe = None
+        self._theme_connected = False
         self._alive = True
+
+        self._signals = _ChessSignals(self)
+        self._signals.state.connect(self._on_state)
+        self._signals.board.connect(self._on_board)
+        self._signals.position.connect(self._on_position)
+        self._signals.move.connect(self._on_move)
+        self._signals.solution.connect(self._on_solution)
+        self._signals.error.connect(self._on_error)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(10)
 
-        card = QFrame()
-        card.setProperty("chessCard", "true")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(12, 10, 12, 10)
-        card_layout.setSpacing(10)
+        control = QFrame()
+        control.setProperty("chessCard", "true")
+        ctrl = QVBoxLayout(control)
+        ctrl.setContentsMargins(12, 10, 12, 10)
+        ctrl.setSpacing(10)
 
         header = QHBoxLayout()
         header.setSpacing(6)
@@ -63,39 +318,107 @@ class ChessTab(QWidget):
         self.target_dot.setProperty("chessDot", "true")
         self.target_dot.setProperty("chessTone", "idle")
         header.addWidget(self.target_dot)
-
         self.target_label = QLabel(tr("目标：未连接安卓设备"))
         self.target_label.setWordWrap(True)
         header.addWidget(self.target_label, 1)
-        card_layout.addLayout(header)
+        self.state_badge = QLabel()
+        self.state_badge.setProperty("chessBadge", "true")
+        self.state_badge.setProperty("chessTone", "idle")
+        header.addWidget(self.state_badge)
+        ctrl.addLayout(header)
 
-        self.title_label = QLabel(tr("残局助手"))
-        self.title_label.setProperty("chessTitle", "true")
-        card_layout.addWidget(self.title_label)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.start_button = QPushButton(tr("开始"))
+        self.pause_button = QPushButton(tr("暂停"))
+        self.end_button = QPushButton(tr("结束"))
+        apply_execution_button_style(self.start_button, "run")
+        apply_execution_button_style(self.pause_button, "pause")
+        apply_execution_button_style(self.end_button, "stop")
+        for button in (self.start_button, self.pause_button, self.end_button):
+            buttons.addWidget(button, 1)
+        ctrl.addLayout(buttons)
+
+        options = QHBoxLayout()
+        options.setSpacing(6)
+        self.hint_button = QPushButton(tr("只提示"))
+        self.hint_button.setCheckable(True)
+        self.hint_button.setChecked(True)
+        self.auto_button = QPushButton(tr("自动落子"))
+        self.auto_button.setCheckable(True)
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        self._mode_group.addButton(self.hint_button)
+        self._mode_group.addButton(self.auto_button)
+        self._mode_group.buttonToggled.connect(self._sync_mode_buttons)
+        self._sync_mode_buttons()
+        fit_button_width(self.hint_button, self.auto_button)
+        options.addWidget(self.hint_button)
+        options.addWidget(self.auto_button)
+        options.addStretch(1)
+        ctrl.addLayout(options)
+        root.addWidget(control)
+
+        board_card = QFrame()
+        board_card.setProperty("chessCard", "true")
+        board_layout = QVBoxLayout(board_card)
+        board_layout.setContentsMargins(12, 10, 12, 10)
+        board_layout.setSpacing(6)
+        self.board_title = QLabel(tr("识别的棋盘"))
+        self.board_title.setProperty("chessTitle", "true")
+        board_layout.addWidget(self.board_title)
+        self.board_view = BoardView()
+        board_layout.addWidget(self.board_view, 1)
+        self.board_hint = QLabel(tr("进入棋局后点「开始」：只提示只给解法，自动落子会真的落子"))
+        self.board_hint.setWordWrap(True)
+        self.board_hint.setProperty("tone", "muted")
+        board_layout.addWidget(self.board_hint)
+        root.addWidget(board_card, 1)
+
+        self.line_title = QLabel(tr("解法"))
+        self.line_title.setProperty("chessTitle", "true")
+        root.addWidget(self.line_title)
+        self.line_label = QLabel(tr("尚未求解"))
+        self.line_label.setProperty("chessLine", "true")
+        self.line_label.setWordWrap(True)
+        root.addWidget(self.line_label)
 
         self.notice_bar = QFrame()
         self.notice_bar.setProperty("chessNotice", "true")
         self.notice_bar.setProperty("chessTone", "info")
         notice_layout = QHBoxLayout(self.notice_bar)
         notice_layout.setContentsMargins(10, 7, 10, 7)
-        self.notice_label = QLabel(
-            tr("尚未接入求解引擎：盘面识别与杀棋搜索将在后续提交接入"))
-        self.notice_label.setWordWrap(True)
-        self.notice_label.setProperty("chessNoticeText", "true")
-        self.notice_label.setProperty("chessTone", "info")
-        notice_layout.addWidget(self.notice_label)
-        card_layout.addWidget(self.notice_bar)
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        self.status_label.setProperty("chessNoticeText", "true")
+        self.status_label.setProperty("chessTone", "info")
+        notice_layout.addWidget(self.status_label)
+        self.notice_bar.setVisible(False)
+        root.addWidget(self.notice_bar)
 
-        root.addWidget(card)
-        root.addStretch(1)
+        self.stats_label = QLabel()
+        self.stats_label.setWordWrap(True)
+        self.stats_label.setProperty("tone", "muted")
+        root.addWidget(self.stats_label)
 
+        self.start_button.clicked.connect(self._start)
+        self.pause_button.clicked.connect(self._pause)
+        self.end_button.clicked.connect(self._end)
+        self.destroyed.connect(self._on_destroyed)
         register_cleanup = getattr(self._host, "register_cleanup", None)
         if callable(register_cleanup):
             register_cleanup(self._shutdown)
+        self._subscribe_run_events()
+        self._connect_theme_change()
+        self._set_badge("idle")
+        self._refresh_buttons()
+        self._refresh_stats()
 
     def showEvent(self, event):  # noqa: N802 - Qt API
         super().showEvent(event)
         self._refresh_target()
+
+    # ─── 目标与运行事件 ───────────────────────────────
 
     def _refresh_target(self) -> None:
         target = self._host._active_execution_target()
@@ -104,19 +427,318 @@ class ChessTab(QWidget):
         elif target.kind != "adb":
             self._set_target_display(
                 tr("目标：{name}（残局助手仅支持安卓设备）").format(
-                    name=target.display_name),
-                "warning",
-            )
+                    name=target.display_name), "warning")
         else:
             self._set_target_display(
                 tr("目标：{name}").format(name=target.display_name),
-                "success" if target.ready else "warning",
-            )
+                "success" if target.ready else "warning")
 
     def _set_target_display(self, text: str, tone: str) -> None:
         self.target_label.setText(text)
         self.target_dot.setProperty("chessTone", tone)
         _repolish(self.target_dot)
 
+    def _subscribe_run_events(self) -> None:
+        runtime = getattr(self._host, "plugin_runtime", None)
+        if runtime is None:
+            return
+        try:
+            self._unsubscribe = runtime.subscribe_run_events(self)
+        except Exception:
+            logger.opt(exception=True).warning("[yysls_chess] 订阅运行事件失败")
+
+    def _connect_theme_change(self) -> None:
+        try:
+            get_theme_manager().theme_changed.connect(self._on_theme_changed)
+            self._theme_connected = True
+        except Exception:
+            self._theme_connected = False
+
+    def _on_theme_changed(self, _theme: str) -> None:
+        if not self._alive:
+            return
+        self._sync_mode_buttons()
+        self.board_view.update()
+
+    def on_run_started(self, event) -> None:
+        if self._target_id and event.target_id == self._target_id:
+            self._run_gate.set()
+
+    def on_run_finished(self, event) -> None:
+        if not self._target_id or event.target_id == self._target_id:
+            self._run_gate.clear()
+
+    def on_stop_requested(self, event) -> None:
+        pass
+
+    def on_run_control_changed(self, event) -> None:
+        pass
+
+    # ─── 开始 / 暂停 / 结束 ───────────────────────────
+
+    def _sync_mode_buttons(self, *_args) -> None:
+        apply_compact_button_style(
+            self.hint_button,
+            variant="action" if self.hint_button.isChecked() else "neutral")
+        apply_compact_button_style(
+            self.auto_button,
+            variant="action" if self.auto_button.isChecked() else "neutral")
+        self._auto = self.auto_button.isChecked()
+
+    def _prepare_target(self):
+        target = self._host._active_execution_target()
+        if target is None or not target.ready:
+            self._show_notice(tr("请先连接安卓设备"), tone="warning")
+            return None
+        if target.kind != "adb":
+            self._show_notice(tr("残局助手仅支持安卓目标，请在主窗口切换到安卓设备"),
+                              tone="warning")
+            return None
+        if self._host.is_running:
+            self._show_notice(tr("任务运行中，暂不可开始"), tone="warning")
+            return None
+        return target
+
+    def _start(self) -> None:
+        if self._running:
+            return
+        target = self._prepare_target()
+        if target is None:
+            return
+        snapshot = target.snapshot()
+        self._generation += 1
+        generation = self._generation
+        self._auto = self.auto_button.isChecked()
+        player = ChessPlayer(
+            capture=lambda: snapshot.capture.capture(),
+            tap=lambda x, y: snapshot.input_ctrl.click_screen(
+                x, y, "yysls_chess", random_offset=True),
+            glyphs=build_glyph_reader(self._ensure_ocr()),
+            place_moves=self._auto,
+            should_pause=self._run_gate.is_set,
+            on_state=lambda key: self._signals.state.emit(generation, key),
+            on_board=lambda reading: self._signals.board.emit(generation, reading),
+            on_position=lambda board: self._signals.position.emit(generation, board),
+            on_move=lambda record: self._signals.move.emit(generation, record),
+            on_solution=lambda solution: self._signals.solution.emit(generation, solution),
+            on_error=lambda error: self._signals.error.emit(generation, error),
+            on_failure_frame=self._save_failure_frame,
+        )
+        self._target_id = target.id
+        self._player = player
+        self._run_gate.clear()
+        self._paused = False
+        self._solution = None
+        self._last_move = None
+        self._board = tuple(0 for _ in range(_LINES * _RANKS))
+        self.board_view.set_board(self._board, None)
+        self.line_label.setText(tr("尚未求解"))
+        self._set_target_display(
+            tr("目标：{name}").format(name=target.display_name), "success")
+        self._hide_notice()
+        self._set_running(True)
+        self._set_badge("scanning")
+        self._refresh_stats()
+        player.start()
+
+    def _pause(self) -> None:
+        if not self._running:
+            return
+        self._paused = True
+        self._stop_player()
+        self._set_badge("paused")
+
+    def _end(self) -> None:
+        if not self._running and not self._paused:
+            return
+        self._paused = False
+        self._stop_player()
+        self._board = tuple(0 for _ in range(_LINES * _RANKS))
+        self._solution = None
+        self._last_move = None
+        self.board_view.set_board(self._board, None)
+        self.line_label.setText(tr("尚未求解"))
+        self._set_badge("idle")
+        self._hide_notice()
+        self._refresh_stats()
+
+    def _stop_player(self) -> None:
+        player, self._player = self._player, None
+        self._generation += 1
+        self._target_id = ""
+        self._run_gate.clear()
+        if player is not None:
+            player.stop(timeout=1.0)
+        self._set_running(False)
+
+    # ─── 回调（主线程）────────────────────────────────
+
+    def _on_state(self, generation: int, key: str) -> None:
+        if not self._alive or generation != self._generation:
+            return
+        if key in {"paused", "place_failed", "blocked", "finished", "won", "lost"}:
+            self._player = None
+            self._paused = True
+            self._set_running(False)
+        self._set_badge(key)
+        message = _status_message(key)
+        if message:
+            tone = ("info" if key in {"finished", "won"} else
+                    "danger" if key == "capture_failed" else "warning")
+            self._show_notice(message, tone=tone)
+        elif key in {"scanning", "solving", "placing", "placed", "settling"}:
+            self._hide_notice()
+        self._refresh_stats()
+
+    def _on_board(self, generation: int, reading: object) -> None:
+        if not self._alive or generation != self._generation:
+            return
+        if not isinstance(reading, BoardReading):
+            return
+        self._reading = reading
+        self._refresh_stats()
+
+    def _on_position(self, generation: int, board: object) -> None:
+        if not self._alive or generation != self._generation:
+            return
+        if not isinstance(board, tuple):
+            return
+        self._board = board
+        self.board_view.set_board(board, self._last_move)
+        self._refresh_stats()
+
+    def _on_move(self, generation: int, record: object) -> None:
+        if not self._alive or generation != self._generation:
+            return
+        if not isinstance(record, MoveRecord):
+            return
+        self._last_move = record.target
+        self.board_view.set_board(self._board, self._last_move)
+
+    def _on_solution(self, generation: int, solution: object) -> None:
+        if not self._alive or generation != self._generation:
+            return
+        if not isinstance(solution, MateSolution):
+            return
+        self._solution = solution
+        self.line_label.setText(self._format_solution(solution))
+
+    def _on_error(self, generation: int, error: object) -> None:
+        if not self._alive or generation != self._generation:
+            return
+        if not isinstance(error, Exception):
+            return
+        logger.opt(exception=error).warning("[yysls_chess] 对局循环失败: {}", error)
+        self._set_badge("error")
+        self._show_notice(tr("识别失败：{error}").format(error=error), tone="danger")
+
+    def _format_solution(self, solution: MateSolution) -> str:
+        """把主变排成「车 7,9 → 6,9」这种可读的坐标序列。"""
+        position = Position(self._board)
+        parts = [tr("{mate} 步将死 · {nodes} 节点 · {seconds} 秒").format(
+            mate=solution.mate_in, nodes=solution.nodes,
+            seconds=f"{solution.elapsed:.1f}")]
+        for move in solution.line:
+            piece = position.board[move[0]]
+            if not piece:
+                break
+            source_row, source_col = divmod(move[0], _LINES)
+            target_row, target_col = divmod(move[1], _LINES)
+            parts.append(f"{glyph_of(piece)} {source_row + 1},{source_col + 1}"
+                         f" → {target_row + 1},{target_col + 1}")
+            position.make(move)
+        return "\n".join(parts)
+
+    def _save_failure_frame(self, frame, note: str) -> None:
+        """落子失败时把当时画面存到 logs/diagnostics/chess，按实图定位。"""
+        try:
+            target_dir = PROJECT_ROOT / "logs" / "diagnostics" / "chess"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            path = target_dir / f"chess_{time.strftime('%Y%m%d_%H%M%S')}.png"
+            cv2.imwrite(str(path), frame)
+        except Exception:
+            logger.opt(exception=True).warning("[yysls_chess] 保存留证图失败")
+            return
+        logger.warning("[yysls_chess] 留证：{}（{}）", path, note)
+
+    # ─── 状态与文案 ───────────────────────────────────
+
+    def _ensure_ocr(self) -> OCREngine:
+        if self._ocr is None:
+            self._ocr = OCREngine()
+        return self._ocr
+
+    def _set_running(self, running: bool) -> None:
+        self._running = running
+        self._refresh_buttons()
+
+    def _refresh_buttons(self) -> None:
+        idle = not self._running
+        self.start_button.setEnabled(idle)
+        self.pause_button.setEnabled(self._running)
+        self.end_button.setEnabled(self._running or self._paused)
+        self.hint_button.setEnabled(idle)
+        self.auto_button.setEnabled(idle)
+        apply_execution_button_style(
+            self.start_button, "run" if idle else "disabled")
+        apply_execution_button_style(
+            self.pause_button, "pause" if self._running else "disabled")
+        apply_execution_button_style(
+            self.end_button, "stop" if (self._running or self._paused) else "disabled")
+        self.start_button.setText(tr("开始"))
+
+    def _set_badge(self, key: str) -> None:
+        text, tone = _badge_meta(key)
+        self.state_badge.setText(text)
+        self.state_badge.setProperty("chessTone", tone)
+        _repolish(self.state_badge)
+
+    def _show_notice(self, text: str, *, tone: str = "info") -> None:
+        self.status_label.setText(text)
+        self.notice_bar.setProperty("chessTone", tone)
+        self.status_label.setProperty("chessTone", tone)
+        _repolish(self.notice_bar, self.status_label)
+        self.notice_bar.setVisible(True)
+
+    def _hide_notice(self) -> None:
+        self.notice_bar.setVisible(False)
+
+    def _refresh_stats(self) -> None:
+        red = sum(1 for piece in self._board if piece and piece_side(piece) == RED)
+        black = sum(1 for piece in self._board if piece and piece_side(piece) == BLACK)
+        parts = [
+            tr("模式：{mode}").format(mode=tr("自动落子") if self._auto else tr("只提示")),
+            tr("盘面：红 {red} 子 / 黑 {black} 子").format(red=red, black=black),
+        ]
+        if self._reading is not None:
+            parts.append(tr("画面：红 {red} / 黑 {black}").format(
+                red=self._reading.count(COLOR_RED),
+                black=self._reading.count(COLOR_BLACK)))
+        self.stats_label.setText(" · ".join(parts))
+
+    # ─── 生命周期 ─────────────────────────────────────
+
     def _shutdown(self) -> None:
         self._alive = False
+        self._stop_player()
+        unsubscribe, self._unsubscribe = self._unsubscribe, None
+        if unsubscribe is not None:
+            try:
+                unsubscribe()
+            except Exception:
+                pass
+        if self._theme_connected:
+            self._theme_connected = False
+            try:
+                get_theme_manager().theme_changed.disconnect(self._on_theme_changed)
+            except Exception:
+                pass
+        ocr, self._ocr = self._ocr, None
+        if ocr is not None:
+            try:
+                ocr.close()
+            except Exception:
+                pass
+
+    def _on_destroyed(self, *_args) -> None:
+        self._shutdown()

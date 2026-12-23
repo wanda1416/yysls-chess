@@ -79,6 +79,8 @@ class ChessPlayer:
         on_board: Callable[[BoardReading], None] | None = None,
         on_move: Callable[[MoveRecord], None] | None = None,
         on_solution: Callable[[MateSolution], None] | None = None,
+        on_position: Callable[[tuple[int, ...]], None] | None = None,
+        place_moves: bool = True,
         on_error: Callable[[Exception], None] | None = None,
         on_failure_frame: Callable[[np.ndarray, str], None] | None = None,
         should_pause: Callable[[], bool] | None = None,
@@ -101,6 +103,8 @@ class ChessPlayer:
         self._on_board = on_board
         self._on_move = on_move
         self._on_solution = on_solution
+        self._on_position = on_position
+        self._place_moves = place_moves
         self._on_error = on_error
         self._on_failure_frame = on_failure_frame
         self._should_pause = should_pause
@@ -110,6 +114,7 @@ class ChessPlayer:
         self._sleep = sleep
         self._position: Position | None = None
         self._last_fingerprint: str | None = None
+        self._hint_hash: int | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -214,6 +219,7 @@ class ChessPlayer:
             self._emit("paused")
             return False
         self._emit("ready")
+        self._notify_position()
         return self._advance(frame, reading)
 
     # ─── 同步与决策 ───────────────────────────────────
@@ -241,6 +247,7 @@ class ChessPlayer:
         moved = position.board[source]
         position.make((source, target))
         self._notify_move(MoveRecord(record.source, record.target, moved))
+        self._notify_position()
         self._emit("placed" if piece_side(moved) == self._our_side
                    else "opponent_moved")
         if not self._settle_result():
@@ -303,11 +310,40 @@ class ChessPlayer:
         if position.side != self._our_side:
             self._emit("waiting_opponent")
             return True
+        if not self._place_moves:
+            return self._hint(position)
         capture = self._king_capture_move()
         if capture is not None:
             # 实测燕云以吃将收局：能直接吃将就立即收，不再证明将死。
             return self._place(frame, reading, capture, None)
         return self._solve_and_place(frame, reading)
+
+    def _hint(self, position: Position) -> bool:
+        """只提示模式：解一次就停，把解法交给界面，等盘面变化后再解。"""
+        if self._hint_hash == position.hash:
+            return True
+        solution = self._solve_position()
+        if solution is None:
+            self._hint_hash = position.hash
+            self._emit("no_mate")
+            return True
+        self._hint_hash = position.hash
+        if self._on_solution is not None:
+            self._on_solution(solution)
+        self._emit("hint_ready")
+        return True
+
+    def _solve_position(self) -> MateSolution | None:
+        self._emit("solving")
+        try:
+            return self._solve(
+                self._position.copy(),
+                max_plies=self._solve_plies,
+                time_budget=self._solve_budget,
+            )
+        except Exception as error:  # noqa: BLE001
+            self._error(error)
+            return None
 
     def _king_capture_move(self) -> tuple[int, int] | None:
         """找一步能直接吃到对方将帅的着法；找不到返回 None。"""
@@ -330,17 +366,7 @@ class ChessPlayer:
         return None
 
     def _solve_and_place(self, frame: np.ndarray, reading: BoardReading) -> bool:
-        self._emit("solving")
-        try:
-            solution = self._solve(
-                self._position.copy(),
-                max_plies=self._solve_plies,
-                time_budget=self._solve_budget,
-            )
-        except Exception as error:  # noqa: BLE001
-            self._error(error)
-            self._emit("paused")
-            return False
+        solution = self._solve_position()
         if solution is None:
             self._emit("no_mate")
             return False
@@ -377,6 +403,7 @@ class ChessPlayer:
         # 不必再等一次差分——实机上正是多等一帧，把动画当成了另一手棋。
         self._position.make(move)
         self._notify_move(MoveRecord(source, target, piece))
+        self._notify_position()
         self._emit("placed")
         return self._settle_result()
 
@@ -421,6 +448,11 @@ class ChessPlayer:
     def _notify_move(self, record: MoveRecord) -> None:
         if self._on_move is not None:
             self._on_move(record)
+
+    def _notify_position(self) -> None:
+        """把跟踪的局面快照发给界面；元组不可变，跨线程读也安全。"""
+        if self._on_position is not None and self._position is not None:
+            self._on_position(tuple(self._position.board))
 
     def _error(self, error: Exception) -> None:
         if self._on_error is not None:

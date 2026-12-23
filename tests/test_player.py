@@ -82,7 +82,7 @@ class FakeGlyphs:
         return piece & 7 if piece else None
 
 
-def _build(position: Position, *, responsive: bool = True):
+def _build(position: Position, *, responsive: bool = True, place_moves: bool = True):
     game = FakeGame(position, responsive=responsive)
     states: list[str] = []
     moves: list = []
@@ -99,6 +99,7 @@ def _build(position: Position, *, responsive: bool = True):
         settle_timeout=0.0,
         solve_plies=5,
         solve_budget=5.0,
+        place_moves=place_moves,
         sleep=lambda seconds: None,
     )
     return game, player, states, moves, solutions
@@ -191,6 +192,17 @@ def test_opponent_illegal_move_is_accepted() -> None:
     assert "won" in states
     assert player.position is not None
     assert player.position.at(3, 3) == make_piece(RED, CHARIOT)   # 车吃掉了将
+
+
+def test_hint_mode_never_taps_and_solves_once() -> None:
+    """只提示模式：给解法但一下都不点，同一局面不重复求解。"""
+    game, player, states, _moves, solutions = _build(
+        Position.from_fen(MATE_IN_TWO_FEN), place_moves=False)
+    for _ in range(4):
+        assert player._tick() is True
+    assert game.taps == []
+    assert len(solutions) == 1
+    assert "hint_ready" in states
 
 
 def test_no_mate_stops_the_loop() -> None:
