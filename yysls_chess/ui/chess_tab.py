@@ -135,9 +135,14 @@ QLabel[chessNoticeText="true"][chessTone="info"] {{ color: {t.info}; font-size: 
 QLabel[chessNoticeText="true"][chessTone="warning"] {{ color: {t.warning}; font-size: 12px; }}
 QLabel[chessNoticeText="true"][chessTone="danger"] {{ color: {t.danger}; font-size: 12px; }}
 QLabel[chessLine="true"] {{
-    color: {t.text};
+    color: {t.text_muted};
     font-family: "Consolas", "Menlo", monospace;
     font-size: 12px;
+}}
+QLabel[chessNext="true"] {{
+    color: {t.text};
+    font-size: 22px;
+    font-weight: 600;
 }}
 """
 
@@ -449,6 +454,42 @@ class ChessTab(QWidget):
         self._sync_engine_buttons()
         root.addWidget(control)
 
+        # 下一手是面板里最该被看见的输出，固定在控制区下方，棋盘与统计都往后排。
+        next_card = QFrame()
+        next_card.setProperty("chessCard", "true")
+        next_layout = QVBoxLayout(next_card)
+        next_layout.setContentsMargins(12, 10, 12, 10)
+        next_layout.setSpacing(4)
+        self.next_caption = QLabel(tr("下一手"))
+        self.next_caption.setProperty("chessTitle", "true")
+        next_layout.addWidget(self.next_caption)
+        self.next_move = QLabel(tr("等待识别"))
+        self.next_move.setProperty("chessNext", "true")
+        self.next_move.setWordWrap(True)
+        next_layout.addWidget(self.next_move)
+        self.next_meta = QLabel("")
+        self.next_meta.setWordWrap(True)
+        self.next_meta.setProperty("tone", "muted")
+        next_layout.addWidget(self.next_meta)
+        self.line_label = QLabel(tr("尚未求解"))
+        self.line_label.setProperty("chessLine", "true")
+        self.line_label.setWordWrap(True)
+        next_layout.addWidget(self.line_label)
+        root.addWidget(next_card)
+
+        self.notice_bar = QFrame()
+        self.notice_bar.setProperty("chessNotice", "true")
+        self.notice_bar.setProperty("chessTone", "info")
+        notice_layout = QHBoxLayout(self.notice_bar)
+        notice_layout.setContentsMargins(10, 7, 10, 7)
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        self.status_label.setProperty("chessNoticeText", "true")
+        self.status_label.setProperty("chessTone", "info")
+        notice_layout.addWidget(self.status_label)
+        self.notice_bar.setVisible(False)
+        root.addWidget(self.notice_bar)
+
         board_card = QFrame()
         board_card.setProperty("chessCard", "true")
         board_layout = QVBoxLayout(board_card)
@@ -464,27 +505,6 @@ class ChessTab(QWidget):
         self.board_hint.setProperty("tone", "muted")
         board_layout.addWidget(self.board_hint)
         root.addWidget(board_card, 1)
-
-        self.line_title = QLabel(tr("解法"))
-        self.line_title.setProperty("chessTitle", "true")
-        root.addWidget(self.line_title)
-        self.line_label = QLabel(tr("尚未求解"))
-        self.line_label.setProperty("chessLine", "true")
-        self.line_label.setWordWrap(True)
-        root.addWidget(self.line_label)
-
-        self.notice_bar = QFrame()
-        self.notice_bar.setProperty("chessNotice", "true")
-        self.notice_bar.setProperty("chessTone", "info")
-        notice_layout = QHBoxLayout(self.notice_bar)
-        notice_layout.setContentsMargins(10, 7, 10, 7)
-        self.status_label = QLabel()
-        self.status_label.setWordWrap(True)
-        self.status_label.setProperty("chessNoticeText", "true")
-        self.status_label.setProperty("chessTone", "info")
-        notice_layout.addWidget(self.status_label)
-        self.notice_bar.setVisible(False)
-        root.addWidget(self.notice_bar)
 
         self.stats_label = QLabel()
         self.stats_label.setWordWrap(True)
@@ -700,6 +720,8 @@ class ChessTab(QWidget):
         self._last_move = None
         self._board = tuple(0 for _ in range(_LINES * _RANKS))
         self.board_view.set_board(self._board, None)
+        self.next_move.setText(tr("等待识别"))
+        self.next_meta.setText("")
         self.line_label.setText(tr("尚未求解"))
         self._set_target_display(
             tr("目标：{name}").format(name=target.display_name), "success")
@@ -725,6 +747,8 @@ class ChessTab(QWidget):
         self._solution = None
         self._last_move = None
         self.board_view.set_board(self._board, None)
+        self.next_move.setText(tr("等待识别"))
+        self.next_meta.setText("")
         self.line_label.setText(tr("尚未求解"))
         self._set_badge("idle")
         self._hide_notice()
@@ -751,8 +775,10 @@ class ChessTab(QWidget):
         if not self._alive or generation != self._generation:
             return
         if key in {"paused", "place_failed", "blocked", "finished", "won", "lost"}:
+            # 循环自己收尾（将死、失败、被宿主任务打断）：不是用户暂停，
+            # 因此不能把 _paused 留着，否则「结束」会在对局结束后仍然可点。
             self._player = None
-            self._paused = True
+            self._paused = False
             self._set_running(False)
         self._set_badge(key)
         message = _status_message(key)
@@ -795,7 +821,10 @@ class ChessTab(QWidget):
         if not isinstance(solution, MateSolution):
             return
         self._solution = solution
-        self.line_label.setText(self._format_solution(solution))
+        meta, first, rest = self._format_solution(solution)
+        self.next_move.setText(first)
+        self.next_meta.setText(meta)
+        self.line_label.setText(rest)
 
     def _on_fallback(self, generation: int, move: object, score: int) -> None:
         """没有将死时给出的按子力着法。"""
@@ -804,8 +833,9 @@ class ChessTab(QWidget):
         if not isinstance(move, tuple) or len(move) != 2:
             return
         self._solution = None
-        self.line_label.setText(tr("按子力走：{move}（评估 {score}）").format(
-            move=self._format_move(move), score=score))
+        self.next_move.setText(self._format_move(move))
+        self.next_meta.setText(tr("按子力走 · 评估 {score}").format(score=score))
+        self.line_label.setText("")
 
     def _format_move(self, move: tuple[int, int]) -> str:
         piece = self._board[move[0]] if 0 <= move[0] < len(self._board) else 0
@@ -823,22 +853,24 @@ class ChessTab(QWidget):
         self._set_badge("error")
         self._show_notice(tr("识别失败：{error}").format(error=error), tone="danger")
 
-    def _format_solution(self, solution: MateSolution) -> str:
-        """把主变排成「车 7,9 → 6,9」这种可读的坐标序列。"""
+    def _format_solution(self, solution: MateSolution) -> tuple[str, str, str]:
+        """把主变拆成（概要, 第一手, 后续着法）；第一手要单独放大显示。"""
         position = Position(self._board)
-        parts = [tr("{mate} 步将死 · {nodes} 节点 · {seconds} 秒").format(
-            mate=solution.mate_in, nodes=solution.nodes,
-            seconds=f"{solution.elapsed:.1f}")]
+        entries: list[str] = []
         for move in solution.line:
             piece = position.board[move[0]]
             if not piece:
                 break
             source_row, source_col = divmod(move[0], _LINES)
             target_row, target_col = divmod(move[1], _LINES)
-            parts.append(f"{glyph_of(piece)} {source_row + 1},{source_col + 1}"
-                         f" → {target_row + 1},{target_col + 1}")
+            entries.append(f"{glyph_of(piece)} {source_row + 1},{source_col + 1}"
+                           f" → {target_row + 1},{target_col + 1}")
             position.make(move)
-        return "\n".join(parts)
+        meta = tr("{mate} 步将死 · {nodes} 节点 · {seconds} 秒").format(
+            mate=solution.mate_in, nodes=solution.nodes,
+            seconds=f"{solution.elapsed:.1f}")
+        first = entries[0] if entries else tr("等待识别")
+        return meta, first, "\n".join(entries[1:])
 
     def _save_failure_frame(self, frame, note: str) -> None:
         """落子失败时把当时画面存到 logs/diagnostics/chess，按实图定位。"""
