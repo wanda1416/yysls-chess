@@ -512,8 +512,8 @@ class ChessTab(QWidget):
         right.addWidget(board_card)
         right.addStretch(1)
 
-        body.addLayout(left, 5)
-        body.addLayout(right, 4)
+        body.addLayout(left, 4)
+        body.addLayout(right, 6)
         root.addLayout(body, 1)
 
         saved = load_settings(self._settings_path())
