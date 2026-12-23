@@ -1,0 +1,165 @@
+"""落子状态机回归：用假游戏驱动整条链路，不启线程、不碰真实像素。"""
+from __future__ import annotations
+
+import numpy as np
+
+from yysls_chess.core.player import ChessPlayer
+from yysls_chess.core.rules import RED, Position, make_piece, square
+from yysls_chess.core.vision import (
+    COLOR_EMPTY,
+    DEFAULT_GEOMETRY,
+    BoardReading,
+    color_of_piece,
+)
+
+FRAME_HEIGHT = 1260
+FRAME = np.zeros((FRAME_HEIGHT, 2800, 3), dtype=np.uint8)
+
+#: 红方车(5,0) 平到 (5,4) 即成杀。
+MATE_IN_ONE_FEN = "4k4/3P1P3/9/9/9/R8/9/9/9/3K5 r"
+#: 双车错：红方先走，两步成杀，黑方在第一手后还有应着。
+MATE_IN_TWO_FEN = "3k5/9/R8/9/9/R8/9/9/9/5K3 r"
+#: 只剩两个将，红方走不出杀。
+NO_MATE_FEN = "9/4k4/9/9/9/9/9/9/9/3K5 r"
+
+
+def _square_at(x: int, y: int) -> int:
+    """按交点最近的规则反查截图坐标对应的格号。"""
+    best = (10 ** 9, 0)
+    for index in range(90):
+        row, col = divmod(index, 9)
+        px, py = DEFAULT_GEOMETRY.point(row, col, FRAME_HEIGHT)
+        distance = abs(px - x) + abs(py - y)
+        if distance < best[0]:
+            best = (distance, index)
+    return best[1]
+
+
+class FakeGame:
+    """假游戏：点两次就把这步走到盘面上，可选择对点击不作反应。"""
+
+    def __init__(self, position: Position, *, responsive: bool = True) -> None:
+        self.position = position
+        self.responsive = responsive
+        self.pending_source: int | None = None
+        self.taps: list[tuple[int, int]] = []
+        self.moves: list[tuple[int, int]] = []
+
+    def reading(self) -> BoardReading:
+        return BoardReading(tuple(
+            COLOR_EMPTY if not piece else color_of_piece(piece)
+            for piece in self.position.board))
+
+    def tap(self, x: int, y: int) -> None:
+        self.taps.append((x, y))
+        if not self.responsive:
+            return
+        index = _square_at(x, y)
+        if self.pending_source is None:
+            self.pending_source = index
+            return
+        source, target = self.pending_source, index
+        self.pending_source = None
+        self.moves.append((source, target))
+        self.position.make((source, target))
+
+    def tap_square(self, row: int, col: int) -> None:
+        x, y = DEFAULT_GEOMETRY.point(row, col, FRAME_HEIGHT)
+        self.tap(x, y)
+
+
+class FakeGlyphs:
+    """兵种直接取自假游戏的局面，等价于 OCR 全部认对。"""
+
+    def __init__(self, game: FakeGame) -> None:
+        self._game = game
+        self.reads = 0
+
+    def read_kind(self, frame: np.ndarray, row: int, col: int,
+                  color: int) -> int | None:
+        self.reads += 1
+        piece = self._game.position.at(row, col)
+        return piece & 7 if piece else None
+
+
+def _build(position: Position, *, responsive: bool = True):
+    game = FakeGame(position, responsive=responsive)
+    states: list[str] = []
+    moves: list = []
+    solutions: list = []
+    player = ChessPlayer(
+        capture=lambda: FRAME,
+        tap=game.tap,
+        glyphs=FakeGlyphs(game),
+        read=lambda frame, geometry: game.reading(),
+        present=lambda frame, geometry: True,
+        on_state=states.append,
+        on_move=moves.append,
+        on_solution=solutions.append,
+        settle_timeout=0.0,
+        solve_plies=5,
+        solve_budget=5.0,
+        sleep=lambda seconds: None,
+    )
+    return game, player, states, moves, solutions
+
+
+def test_places_mating_move_then_reports_win() -> None:
+    game, player, states, moves, solutions = _build(Position.from_fen(MATE_IN_ONE_FEN))
+    assert player._tick() is True
+    assert solutions and solutions[0].mate_in == 1
+    assert len(game.taps) == 2
+    assert len(game.moves) == 1
+
+    assert player._tick() is False          # 盘面确认后将死，收尾
+    assert "won" in states
+    assert len(moves) == 1
+    first = solutions[0].line[0]
+    assert moves[0].source == divmod(first[0], 9)
+    assert moves[0].target == divmod(first[1], 9)
+
+
+def test_place_failure_stops_the_loop() -> None:
+    game, player, states, _moves, solutions = _build(
+        Position.from_fen(MATE_IN_ONE_FEN), responsive=False)
+    assert player._tick() is False
+    assert "placing" in states
+    assert "place_failed" in states
+    assert game.moves == []
+    assert solutions and solutions[0].mate_in == 1
+
+
+def test_unexplained_change_triggers_resync() -> None:
+    game, player, states, _moves, _solutions = _build(
+        Position.from_fen(MATE_IN_TWO_FEN))
+    assert player._tick() is True            # 首轮：识别 + 两步杀首着
+    assert player._tick() is True            # 次轮：确认落子后轮到黑方
+    assert "waiting_opponent" in states
+    assert len(game.taps) == 2
+
+    # 凭空多出一枚红兵：不可能是单子位移
+    game.position.board[square(4, 4)] = make_piece(RED, 7)
+    assert player._tick() is True
+    assert "resync" in states
+    assert player.position is not None
+    assert player.position.at(4, 4) == make_piece(RED, 7)
+    assert player.position.side == 1         # 重读后仍记得该黑方走
+
+
+def test_illegal_opponent_move_stops_the_loop() -> None:
+    game, player, states, _moves, _solutions = _build(
+        Position.from_fen(MATE_IN_TWO_FEN))
+    assert player._tick() is True
+    assert player._tick() is True
+    assert "waiting_opponent" in states
+
+    game.tap_square(0, 3)                    # 黑将从 (0,3) 直接飞到宫外 (3,3)
+    game.tap_square(3, 3)
+    assert player._tick() is False
+    assert "unexpected_move" in states
+
+
+def test_no_mate_stops_the_loop() -> None:
+    _game, player, states, _moves, _solutions = _build(Position.from_fen(NO_MATE_FEN))
+    assert player._tick() is False
+    assert "no_mate" in states

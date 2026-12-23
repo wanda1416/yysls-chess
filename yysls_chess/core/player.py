@@ -1,0 +1,405 @@
+"""自动落子状态机：截图 → 识别 → 同步局面 → 求解 → 点两下落子 → 校验。
+
+循环跑在后台线程里，截图、点击、OCR 全部注入，单测可以直接喂假实现，
+``_tick`` 是单步入口，不依赖线程。
+
+局面同步按「单子位移」推导：正常对局每次只有一枚棋子从一格挪到另一格，识别只用来
+确认占位与颜色，兵种从跟踪的局面里继承，因此除了开局那一次，不需要反复识字。
+一旦变化解释不通（多格同时变化、颜色翻转），就退回整盘重新识别兵种。
+"""
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import numpy as np
+
+from .rules import RED, SQUARES, Position, piece_side
+from .search import MateSolution, solve_mate
+from .vision import (
+    COLOR_BLACK,
+    COLOR_EMPTY,
+    COLOR_RED,
+    DEFAULT_GEOMETRY,
+    BoardGeometry,
+    BoardReading,
+    GlyphReader,
+    board_present,
+    build_position,
+    color_of_piece,
+    read_board,
+)
+
+#: 轮询间隔：只在两次采样之间留出识别与点击开销。
+DEFAULT_INTERVAL = 0.35
+#: 两次点击的间隔：第一下选中棋子，第二下才落到目标点。
+TAP_GAP = 0.35
+#: 落子后等盘面变化的时间。
+SETTLE_TIMEOUT = 1.6
+#: 等待盘面变化时的轮询间隔。
+SETTLE_POLL = 0.15
+#: 求解默认深度与预算。
+SOLVE_MAX_PLIES = 9
+SOLVE_TIME_BUDGET = 3.0
+
+
+@dataclass(frozen=True)
+class MoveRecord:
+    """一次被识别确认的走子。"""
+
+    source: tuple[int, int]
+    target: tuple[int, int]
+    piece: int
+
+
+def _opposite(color: int) -> int:
+    """红黑互换。"""
+    return COLOR_BLACK if color == COLOR_RED else COLOR_RED
+
+
+class ChessPlayer:
+    """自动对局循环；回调都在工作线程里触发，UI 侧自行切回主线程。"""
+
+    def __init__(
+        self,
+        *,
+        capture: Callable[[], np.ndarray | None],
+        tap: Callable[[int, int], None],
+        our_side: int = RED,
+        geometry: BoardGeometry = DEFAULT_GEOMETRY,
+        glyphs: GlyphReader | None = None,
+        read: Callable[[np.ndarray, BoardGeometry], BoardReading] = read_board,
+        present: Callable[[np.ndarray, BoardGeometry], bool] = board_present,
+        solve: Callable[..., MateSolution | None] = solve_mate,
+        solve_plies: int = SOLVE_MAX_PLIES,
+        solve_budget: float = SOLVE_TIME_BUDGET,
+        on_state: Callable[[str], None] | None = None,
+        on_board: Callable[[BoardReading], None] | None = None,
+        on_move: Callable[[MoveRecord], None] | None = None,
+        on_solution: Callable[[MateSolution], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        on_failure_frame: Callable[[np.ndarray, str], None] | None = None,
+        should_pause: Callable[[], bool] | None = None,
+        interval: float = DEFAULT_INTERVAL,
+        tap_gap: float = TAP_GAP,
+        settle_timeout: float = SETTLE_TIMEOUT,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._capture = capture
+        self._tap = tap
+        self._our_side = our_side
+        self._geometry = geometry
+        self._glyphs = glyphs
+        self._read = read
+        self._present = present
+        self._solve = solve
+        self._solve_plies = solve_plies
+        self._solve_budget = solve_budget
+        self._on_state = on_state
+        self._on_board = on_board
+        self._on_move = on_move
+        self._on_solution = on_solution
+        self._on_error = on_error
+        self._on_failure_frame = on_failure_frame
+        self._should_pause = should_pause
+        self._interval = interval
+        self._tap_gap = tap_gap
+        self._settle_timeout = settle_timeout
+        self._sleep = sleep
+        self._position: Position | None = None
+        self._pending: tuple[int, int] | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # ─── 生命周期 ─────────────────────────────────────
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="yysls-chess-player", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """请求停止；在自身线程里调用时只置位，不 join 自己。"""
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    @property
+    def running(self) -> bool:
+        thread = self._thread
+        return bool(
+            thread is not None and thread.is_alive() and not self._stop.is_set())
+
+    @property
+    def position(self) -> Position | None:
+        return self._position
+
+    def _run(self) -> None:
+        self._emit("scanning")
+        while not self._stop.is_set():
+            if self._paused():
+                self._emit("blocked")
+                return
+            if not self._tick():
+                return
+            self._stop.wait(self._interval)
+        self._emit("paused")
+
+    # ─── 单步 ─────────────────────────────────────────
+
+    def _tick(self) -> bool:
+        """跑一轮采样与决策；返回 False 表示循环应当结束。"""
+        frame = self._capture()
+        if frame is None:
+            self._emit("capture_failed")
+            return True
+        if not self._present(frame, self._geometry):
+            self._emit("not_in_game")
+            return True
+        try:
+            reading = self._read(frame, self._geometry)
+        except Exception as error:  # noqa: BLE001 - 识别异常上报后停在原地
+            self._error(error)
+            self._emit("paused")
+            return False
+        self._notify_board(reading)
+
+        if self._position is None:
+            return self._bootstrap(frame, reading)
+        return self._advance(frame, reading)
+
+    # ─── 首次识别 ─────────────────────────────────────
+
+    def _bootstrap(self, frame: np.ndarray, reading: BoardReading) -> bool:
+        """逐子读兵种并建立跟踪局面；有认不出的棋子就留证后重试。"""
+        if self._glyphs is None:
+            self._error(RuntimeError("缺少兵种识别，无法建立局面"))
+            self._emit("paused")
+            return False
+        kinds = [0] * SQUARES
+        for index, color in enumerate(reading.cells):
+            if color == COLOR_EMPTY:
+                continue
+            row, col = divmod(index, 9)
+            kind = self._glyphs.read_kind(frame, row, col, color)
+            if kind is None:
+                self._emit("unknown_piece")
+                self._report_failure(frame, f"交点({row},{col}) 认不出兵种")
+                return True
+            kinds[index] = kind
+        try:
+            # 重读兵种时保留原来的轮次：静止的盘面本身看不出该谁走。
+            side = self._position.side if self._position is not None else self._our_side
+            self._position = build_position(reading, kinds, side)
+        except ValueError as error:
+            self._error(error)
+            self._emit("paused")
+            return False
+        self._emit("ready")
+        return self._advance(frame, reading)
+
+    # ─── 同步与决策 ───────────────────────────────────
+
+    def _advance(self, frame: np.ndarray, reading: BoardReading) -> bool:
+        position = self._position
+        if position is None:
+            return self._bootstrap(frame, reading)
+
+        changed, record = self._diff_move(reading, position)
+        if not changed:
+            return self._decide(frame, reading)
+
+        if record is None:
+            # 变化解释不通：整盘重读兵种，避免带着错误局面继续走。
+            # 不清空 _position：重读要沿用它的轮次，静止盘面本身看不出该谁走。
+            self._emit("resync")
+            self._pending = None
+            return self._bootstrap(frame, reading)
+
+        source = record.source[0] * 9 + record.source[1]
+        target = record.target[0] * 9 + record.target[1]
+        if (source, target) not in position.legal_moves():
+            self._emit("unexpected_move")
+            self._report_failure(frame, f"{(record.source)}→{(record.target)} 不是合法着法")
+            return False
+
+        if self._pending is not None and (source, target) != self._pending:
+            self._emit("place_failed")
+            self._report_failure(
+                frame, f"落子未生效：期望 {self._pending}，实际 {(source, target)}")
+            return False
+
+        moved = position.board[source]
+        position.make((source, target))
+        self._pending = None
+        self._notify_move(MoveRecord(record.source, record.target, moved))
+        self._emit("placed" if piece_side(moved) == self._our_side
+                   else "opponent_moved")
+
+        if position.is_mate():
+            self._emit("won" if position.side != self._our_side else "lost")
+            return False
+        return self._decide(frame, reading)
+
+    def _diff_move(
+        self, reading: BoardReading, position: Position
+    ) -> tuple[bool, MoveRecord | None]:
+        """把识别结果与跟踪局面比对，推导出唯一可能的单子位移。"""
+        expected = tuple(
+            COLOR_EMPTY if not piece else color_of_piece(piece)
+            for piece in position.board
+        )
+        diffs = [index for index in range(SQUARES) if reading.cells[index] != expected[index]]
+        if not diffs:
+            return False, None
+        if len(diffs) != 2:
+            return True, None
+        emptied = [index for index in diffs if reading.cells[index] == COLOR_EMPTY]
+        filled = [index for index in diffs if reading.cells[index] != COLOR_EMPTY]
+        if len(emptied) != 1 or len(filled) != 1:
+            return True, None
+        source, target = emptied[0], filled[0]
+        piece = position.board[source]
+        if not piece:
+            return True, None
+        if expected[target] not in (COLOR_EMPTY, _opposite(color_of_piece(piece))):
+            # 目标格原先只能是自己人之外的空点或对方棋子
+            return True, None
+        return True, MoveRecord(
+            (source // 9, source % 9), (target // 9, target % 9), piece)
+
+    def _decide(self, frame: np.ndarray, reading: BoardReading) -> bool:
+        position = self._position
+        if position is None:
+            return self._bootstrap(frame, reading)
+        if position.side != self._our_side:
+            self._emit("waiting_opponent")
+            return True
+        return self._solve_and_place(frame, reading)
+
+    def _solve_and_place(self, frame: np.ndarray, reading: BoardReading) -> bool:
+        self._emit("solving")
+        try:
+            solution = self._solve(
+                self._position.copy(),
+                max_plies=self._solve_plies,
+                time_budget=self._solve_budget,
+            )
+        except Exception as error:  # noqa: BLE001
+            self._error(error)
+            self._emit("paused")
+            return False
+        if solution is None:
+            self._emit("no_mate")
+            return False
+        if not solution.line:
+            self._error(RuntimeError("求解结果缺少主变"))
+            self._emit("paused")
+            return False
+        if self._on_solution is not None:
+            self._on_solution(solution)
+        return self._place(frame, reading, solution.line[0], solution)
+
+    def _place(self, frame: np.ndarray, reading: BoardReading, move: tuple[int, int],
+               solution: MateSolution) -> bool:
+        height = frame.shape[0]
+        source = divmod(move[0], 9)
+        target = divmod(move[1], 9)
+        before = reading.fingerprint()
+        x0, y0 = self._geometry.point(source[0], source[1], height)
+        x1, y1 = self._geometry.point(target[0], target[1], height)
+        self._emit("placing")
+        self._tap(x0, y0)
+        self._sleep(self._tap_gap)
+        if self._stop.is_set():
+            return False
+        self._tap(x1, y1)
+        if not self._wait_change(before):
+            self._emit("place_failed")
+            self._report_failure(
+                frame, f"{solution.mate_in} 步杀首着 {move} 点了没有反应")
+            return False
+        self._pending = move
+        return True
+
+    def _wait_change(self, before: str) -> bool:
+        """等盘面出现变化；期间把识别结果同步给界面。"""
+        deadline = time.monotonic() + max(0.0, self._settle_timeout)
+        while not self._stop.is_set():
+            frame = self._capture()
+            if frame is not None:
+                try:
+                    reading = self._read(frame, self._geometry)
+                except Exception as error:  # noqa: BLE001
+                    self._error(error)
+                    return False
+                self._notify_board(reading)
+                if reading.fingerprint() != before:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            self._sleep(SETTLE_POLL)
+        return False
+
+    # ─── 回调 ─────────────────────────────────────────
+
+    def _paused(self) -> bool:
+        return bool(self._should_pause is not None and self._should_pause())
+
+    def _emit(self, state: str) -> None:
+        if self._on_state is not None:
+            self._on_state(state)
+
+    def _notify_board(self, reading: BoardReading) -> None:
+        if self._on_board is not None:
+            self._on_board(reading)
+
+    def _notify_move(self, record: MoveRecord) -> None:
+        if self._on_move is not None:
+            self._on_move(record)
+
+    def _error(self, error: Exception) -> None:
+        if self._on_error is not None:
+            self._on_error(error)
+
+    def _report_failure(self, frame: np.ndarray, note: str) -> None:
+        if self._on_failure_frame is None:
+            return
+        try:
+            self._on_failure_frame(frame, note)
+        except Exception as error:  # noqa: BLE001 - 留证失败不能盖掉失败上报
+            self._error(error)
+
+
+def build_glyph_reader(ocr: object, geometry: BoardGeometry = DEFAULT_GEOMETRY) -> GlyphReader:
+    """把宿主 OCR 引擎包成兵种识别器：按可信度从高到低取第一条命中兵种的文本。"""
+
+    def recognize(patch: np.ndarray) -> list[str]:
+        recognize_method = getattr(ocr, "recognize", None)
+        if not callable(recognize_method):
+            return []
+        results = list(recognize_method(patch))
+        results.sort(
+            key=lambda item: float(getattr(item, "confidence", 0.0) or 0.0),
+            reverse=True,
+        )
+        return [str(getattr(item, "text", "") or "") for item in results]
+
+    return GlyphReader(recognize, geometry)
+
+
+__all__ = [
+    "DEFAULT_INTERVAL",
+    "SOLVE_MAX_PLIES",
+    "SOLVE_TIME_BUDGET",
+    "TAP_GAP",
+    "ChessPlayer",
+    "MoveRecord",
+    "build_glyph_reader",
+]
