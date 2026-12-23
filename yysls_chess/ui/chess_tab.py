@@ -210,10 +210,17 @@ class BoardView(QWidget):
         self._board: tuple[int, ...] = tuple(0 for _ in range(_LINES * _RANKS))
         self._last_move: tuple[int, int] | None = None
         self.setMinimumSize(120, 132)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
         return QSize(270, 300)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt API
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt API
+        """高度跟着宽度走（8:9 的格数 + 上下留白），别让卡片撑出大片空白。"""
+        return max(132, int((max(40, width) - 32) * 9 / 8) + 32)
 
     def set_board(self, board: tuple[int, ...],
                   last_move: tuple[int, int] | None = None) -> None:
@@ -341,12 +348,7 @@ class ChessTab(QWidget):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(10)
 
-        control = QFrame()
-        control.setProperty("chessCard", "true")
-        ctrl = QVBoxLayout(control)
-        ctrl.setContentsMargins(12, 10, 12, 10)
-        ctrl.setSpacing(10)
-
+        # 顶部：目标与状态，横跨两栏
         header = QHBoxLayout()
         header.setSpacing(6)
         self.target_dot = QLabel("●")
@@ -360,101 +362,15 @@ class ChessTab(QWidget):
         self.state_badge.setProperty("chessBadge", "true")
         self.state_badge.setProperty("chessTone", "idle")
         header.addWidget(self.state_badge)
-        ctrl.addLayout(header)
+        root.addLayout(header)
 
-        buttons = QHBoxLayout()
-        buttons.setSpacing(8)
-        self.start_button = QPushButton(tr("开始"))
-        self.pause_button = QPushButton(tr("暂停"))
-        self.end_button = QPushButton(tr("结束"))
-        apply_execution_button_style(self.start_button, "run")
-        apply_execution_button_style(self.pause_button, "pause")
-        apply_execution_button_style(self.end_button, "stop")
-        for button in (self.start_button, self.pause_button, self.end_button):
-            buttons.addWidget(button, 1)
-        ctrl.addLayout(buttons)
+        # 左右分区：左栏放状态、下一手与控制，右栏只放缩小的棋盘。
+        # 棋盘用来核对识别，不需要大；每步该走什么才是主输出。
+        body = QHBoxLayout()
+        body.setSpacing(10)
+        left = QVBoxLayout()
+        left.setSpacing(8)
 
-        options = QHBoxLayout()
-        options.setSpacing(6)
-        self.hint_button = QPushButton(tr("只提示"))
-        self.hint_button.setCheckable(True)
-        self.hint_button.setChecked(True)
-        self.auto_button = QPushButton(tr("自动落子"))
-        self.auto_button.setCheckable(True)
-        self._mode_group = QButtonGroup(self)
-        self._mode_group.setExclusive(True)
-        self._mode_group.addButton(self.hint_button)
-        self._mode_group.addButton(self.auto_button)
-        self._mode_group.buttonToggled.connect(self._sync_mode_buttons)
-        if load_settings(self._settings_path()).get("auto_mode"):
-            self.auto_button.setChecked(True)
-        self._sync_mode_buttons()
-        fit_button_width(self.hint_button, self.auto_button, minimum=86)
-        options.addWidget(self.hint_button)
-        options.addWidget(self.auto_button)
-        options.addStretch(1)
-        ctrl.addLayout(options)
-
-        engine_row = QHBoxLayout()
-        engine_row.setSpacing(6)
-        self.builtin_button = QPushButton(tr("内置求解"))
-        self.builtin_button.setCheckable(True)
-        self.builtin_button.setChecked(True)
-        self.external_button = QPushButton(tr("外部引擎"))
-        self.external_button.setCheckable(True)
-        self.external_button.setToolTip(
-            tr("引擎由你自行下载并自负其责，插件只按 UCCI 协议调用，不打包也不分发引擎"))
-        self._engine_group = QButtonGroup(self)
-        self._engine_group.setExclusive(True)
-        self._engine_group.addButton(self.builtin_button)
-        self._engine_group.addButton(self.external_button)
-        self._engine_group.buttonToggled.connect(self._sync_engine_buttons)
-        engine_row.addWidget(self.builtin_button)
-        engine_row.addWidget(self.external_button)
-
-        self.download_link = QLabel(f'<a href="{_ENGINE_DOC_URL}">{tr("下载说明")}</a>')
-        self.download_link.setOpenExternalLinks(True)
-        self.download_link.setTextFormat(Qt.TextFormat.RichText)
-        self.download_link.setToolTip(
-            tr("打开插件文档：该下载哪个引擎、NNUE 放哪、路径怎么填"))
-        engine_row.addWidget(self.download_link)
-
-        self.think_label = QLabel(tr("思考时间"))
-        engine_row.addSpacing(8)
-        engine_row.addWidget(self.think_label)
-        self.think_spin = QSpinBox()
-        self.think_spin.setRange(200, 10000)
-        self.think_spin.setSingleStep(100)
-        self.think_spin.setSuffix(" ms")
-        self.think_spin.setFixedWidth(96)
-        self.think_spin.setValue(self._load_think_ms())
-        self.think_spin.setToolTip(
-            tr("外部引擎每步的思考时间；内置求解时用作兜底着法的搜索预算"))
-        self.think_spin.valueChanged.connect(self._save_think_ms)
-        engine_row.addWidget(self.think_spin)
-        engine_row.addStretch(1)
-        ctrl.addLayout(engine_row)
-
-        path_row = QHBoxLayout()
-        path_row.setSpacing(6)
-        self.engine_path = QLineEdit(self._load_engine_path())
-        self.engine_path.setPlaceholderText(tr("选择引擎可执行文件…"))
-        path_row.addWidget(self.engine_path, 1)
-        self.browse_button = QPushButton(tr("浏览…"))
-        apply_compact_button_style(self.browse_button)
-        self.browse_button.clicked.connect(self._browse_engine)
-        fit_button_width(self.browse_button, minimum=64)
-        path_row.addWidget(self.browse_button)
-        ctrl.addLayout(path_row)
-
-        saved = load_settings(self._settings_path())
-        if saved.get("engine_mode"):
-            self.external_button.setChecked(True)
-        fit_button_width(self.builtin_button, self.external_button, minimum=86)
-        self._sync_engine_buttons()
-        root.addWidget(control)
-
-        # 下一手是面板里最该被看见的输出，固定在控制区下方，棋盘与统计都往后排。
         next_card = QFrame()
         next_card.setProperty("chessCard", "true")
         next_layout = QVBoxLayout(next_card)
@@ -475,7 +391,100 @@ class ChessTab(QWidget):
         self.line_label.setProperty("chessLine", "true")
         self.line_label.setWordWrap(True)
         next_layout.addWidget(self.line_label)
-        root.addWidget(next_card)
+        left.addWidget(next_card)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+        self.start_button = QPushButton(tr("开始"))
+        self.pause_button = QPushButton(tr("暂停"))
+        self.end_button = QPushButton(tr("结束"))
+        apply_execution_button_style(self.start_button, "run")
+        apply_execution_button_style(self.pause_button, "pause")
+        apply_execution_button_style(self.end_button, "stop")
+        for button in (self.start_button, self.pause_button, self.end_button):
+            buttons.addWidget(button, 1)
+        left.addLayout(buttons)
+
+        options = QHBoxLayout()
+        options.setSpacing(6)
+        self.hint_button = QPushButton(tr("只提示"))
+        self.hint_button.setCheckable(True)
+        self.hint_button.setChecked(True)
+        self.auto_button = QPushButton(tr("自动落子"))
+        self.auto_button.setCheckable(True)
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        self._mode_group.addButton(self.hint_button)
+        self._mode_group.addButton(self.auto_button)
+        self._mode_group.buttonToggled.connect(self._sync_mode_buttons)
+        if load_settings(self._settings_path()).get("auto_mode"):
+            self.auto_button.setChecked(True)
+        self._sync_mode_buttons()
+        fit_button_width(self.hint_button, self.auto_button, minimum=78)
+        options.addWidget(self.hint_button)
+        options.addWidget(self.auto_button)
+        options.addStretch(1)
+        left.addLayout(options)
+
+        engine_row = QHBoxLayout()
+        engine_row.setSpacing(6)
+        self.builtin_button = QPushButton(tr("内置求解"))
+        self.builtin_button.setCheckable(True)
+        self.builtin_button.setChecked(True)
+        self.external_button = QPushButton(tr("外部引擎"))
+        self.external_button.setCheckable(True)
+        self.external_button.setToolTip(
+            tr("引擎由你自行下载并自负其责，插件只按 UCCI 协议调用，不打包也不分发引擎"))
+        self._engine_group = QButtonGroup(self)
+        self._engine_group.setExclusive(True)
+        self._engine_group.addButton(self.builtin_button)
+        self._engine_group.addButton(self.external_button)
+        self._engine_group.buttonToggled.connect(self._sync_engine_buttons)
+        engine_row.addWidget(self.builtin_button)
+        engine_row.addWidget(self.external_button)
+        self.download_link = QLabel(f'<a href="{_ENGINE_DOC_URL}">{tr("下载说明")}</a>')
+        self.download_link.setOpenExternalLinks(True)
+        self.download_link.setTextFormat(Qt.TextFormat.RichText)
+        self.download_link.setToolTip(
+            tr("打开插件文档：该下载哪个引擎、NNUE 放哪、路径怎么填"))
+        engine_row.addWidget(self.download_link)
+        engine_row.addStretch(1)
+        left.addLayout(engine_row)
+
+        # 引擎相关控件只在外部模式出现：用内置求解时它们全是噪音。
+        self.engine_box = QWidget()
+        engine_layout = QVBoxLayout(self.engine_box)
+        engine_layout.setContentsMargins(0, 0, 0, 0)
+        engine_layout.setSpacing(6)
+        path_row = QHBoxLayout()
+        path_row.setSpacing(6)
+        self.engine_path = QLineEdit(self._load_engine_path())
+        self.engine_path.setPlaceholderText(tr("选择引擎可执行文件…"))
+        path_row.addWidget(self.engine_path, 1)
+        self.browse_button = QPushButton(tr("浏览…"))
+        apply_compact_button_style(self.browse_button)
+        self.browse_button.clicked.connect(self._browse_engine)
+        fit_button_width(self.browse_button, minimum=64)
+        path_row.addWidget(self.browse_button)
+        engine_layout.addLayout(path_row)
+
+        think_row = QHBoxLayout()
+        think_row.setSpacing(6)
+        self.think_label = QLabel(tr("思考时间"))
+        think_row.addWidget(self.think_label)
+        self.think_spin = QSpinBox()
+        self.think_spin.setRange(200, 10000)
+        self.think_spin.setSingleStep(100)
+        self.think_spin.setSuffix(" ms")
+        self.think_spin.setFixedWidth(96)
+        self.think_spin.setValue(self._load_think_ms())
+        self.think_spin.setToolTip(
+            tr("外部引擎每步的思考时间；内置求解时用作兜底着法的搜索预算"))
+        self.think_spin.valueChanged.connect(self._save_think_ms)
+        think_row.addWidget(self.think_spin)
+        think_row.addStretch(1)
+        engine_layout.addLayout(think_row)
+        left.addWidget(self.engine_box)
 
         self.notice_bar = QFrame()
         self.notice_bar.setProperty("chessNotice", "true")
@@ -488,23 +497,30 @@ class ChessTab(QWidget):
         self.status_label.setProperty("chessTone", "info")
         notice_layout.addWidget(self.status_label)
         self.notice_bar.setVisible(False)
-        root.addWidget(self.notice_bar)
+        left.addWidget(self.notice_bar)
+        left.addStretch(1)
 
         board_card = QFrame()
         board_card.setProperty("chessCard", "true")
         board_layout = QVBoxLayout(board_card)
-        board_layout.setContentsMargins(12, 10, 12, 10)
-        board_layout.setSpacing(6)
-        self.board_title = QLabel(tr("识别的棋盘"))
-        self.board_title.setProperty("chessTitle", "true")
-        board_layout.addWidget(self.board_title)
+        board_layout.setContentsMargins(8, 8, 8, 8)
+        board_layout.setSpacing(0)
         self.board_view = BoardView()
-        board_layout.addWidget(self.board_view, 1)
-        self.board_hint = QLabel(tr("进入棋局后点「开始」：只提示只给解法，自动落子会真的落子"))
-        self.board_hint.setWordWrap(True)
-        self.board_hint.setProperty("tone", "muted")
-        board_layout.addWidget(self.board_hint)
-        root.addWidget(board_card, 1)
+        board_layout.addWidget(self.board_view)
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        right.addWidget(board_card)
+        right.addStretch(1)
+
+        body.addLayout(left, 5)
+        body.addLayout(right, 4)
+        root.addLayout(body, 1)
+
+        saved = load_settings(self._settings_path())
+        if saved.get("engine_mode"):
+            self.external_button.setChecked(True)
+        fit_button_width(self.builtin_button, self.external_button, minimum=78)
+        self._sync_engine_buttons()
 
         self.stats_label = QLabel()
         self.stats_label.setWordWrap(True)
@@ -604,10 +620,9 @@ class ChessTab(QWidget):
         apply_compact_button_style(
             self.external_button,
             variant="action" if external else "neutral")
-        fit_button_width(self.builtin_button, self.external_button, minimum=86)
-        self.engine_path.setEnabled(external)
-        self.browse_button.setEnabled(external)
-        self.think_spin.setEnabled(True)
+        fit_button_width(self.builtin_button, self.external_button, minimum=78)
+        self.engine_box.setVisible(external)
+        self.download_link.setVisible(external)
         self._update_setting("engine_mode", external)
 
     def _load_think_ms(self) -> int:
@@ -904,9 +919,7 @@ class ChessTab(QWidget):
         self.auto_button.setEnabled(idle)
         self.builtin_button.setEnabled(idle)
         self.external_button.setEnabled(idle)
-        self.engine_path.setEnabled(idle and self.external_button.isChecked())
-        self.browse_button.setEnabled(idle and self.external_button.isChecked())
-        self.think_spin.setEnabled(idle)
+        self.engine_box.setEnabled(idle)
         apply_execution_button_style(
             self.start_button, "run" if idle else "disabled")
         apply_execution_button_style(

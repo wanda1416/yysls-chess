@@ -8,8 +8,6 @@ yysls_chess:
   "结束": "Stop"
   "只提示": "Hints only"
   "自动落子": "Auto play"
-  "识别的棋盘": "Detected board"
-  "进入棋局后点「开始」：只提示只给解法，自动落子会真的落子": "Open the chess game and press Start: hints only show the line, auto play really moves the pieces"
   "解法": "Solution"
   "尚未求解": "Not solved yet"
   "未开始": "Not started"
