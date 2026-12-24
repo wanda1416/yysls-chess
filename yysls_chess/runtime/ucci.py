@@ -16,8 +16,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .eval import MATE
-from .rules import RED, Position
+from ..core.eval import MATE
+from ..core.rules import RED, Position
 
 #: 等待引擎回应一行的超时（秒）。
 DEFAULT_TIMEOUT = 8.0

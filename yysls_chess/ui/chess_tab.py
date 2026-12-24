@@ -41,7 +41,6 @@ from PyQt6.QtWidgets import (
 )
 
 from ..core.eval import best_move
-from ..core.player import ChessPlayer, MoveRecord, build_glyph_reader
 from ..core.rules import (
     ADVISOR,
     BLACK,
@@ -58,8 +57,9 @@ from ..core.rules import (
 )
 from ..core.search import MateSolution, solve_mate
 from ..core.settings import load_settings, save_settings
-from ..core.ucci import UcciEngine, engine_fallback
 from ..core.vision import COLOR_BLACK, COLOR_RED, BoardReading
+from ..runtime.player import ChessPlayer, MoveRecord, build_glyph_reader
+from ..runtime.ucci import UcciEngine, engine_fallback
 
 #: 棋子字形不跟主题走：红黑双方的字本身就是棋盘信息。
 _RED_GLYPHS = {KING: "帅", ADVISOR: "仕", ELEPHANT: "相",

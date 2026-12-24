@@ -22,7 +22,7 @@ def _manifest() -> PluginManifest:
 def test_declares_single_right_tab() -> None:
     manifest = _manifest()
     assert manifest.id == "yysls_chess"
-    assert manifest.version == "1.0.0"
+    assert manifest.version == "1.0.3"
     assert manifest.plugin_api == PLUGIN_API_VERSION
     assert manifest.i18n_dir == "i18n"
     tabs = manifest.ui.right_tabs

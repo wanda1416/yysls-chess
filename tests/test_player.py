@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import numpy as np
 
-from yysls_chess.core.player import ChessPlayer
 from yysls_chess.core.rules import (
     BLACK,
     CHARIOT,
@@ -21,6 +20,7 @@ from yysls_chess.core.vision import (
     BoardReading,
     color_of_piece,
 )
+from yysls_chess.runtime.player import ChessPlayer
 
 FRAME_HEIGHT = 1260
 FRAME = np.zeros((FRAME_HEIGHT, 2800, 3), dtype=np.uint8)
@@ -371,7 +371,7 @@ def test_external_engine_mode_plays_the_engine_move() -> None:
     import sys
     from pathlib import Path
 
-    from yysls_chess.core.ucci import UcciEngine, engine_fallback
+    from yysls_chess.runtime.ucci import UcciEngine, engine_fallback
 
     fixture = Path(__file__).resolve().parent / "fixtures" / "fake_ucci_engine.py"
     # a4a1：红车(5,0) 沿直线退到 (8,0)，在这个局面里是合法着法

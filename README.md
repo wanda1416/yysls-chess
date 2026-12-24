@@ -96,9 +96,10 @@ yysls_chess/
     search.py          将死搜索：αβ + 迭代加深 + 置换表
     eval.py            子力评估与兜底着法
     vision.py          盘面识别：几何、交点颜色、字形 OCR
+    settings.py        设置读写
+  runtime/
     player.py          自动落子状态机（截图 → 识别 → 求解 → 点击 → 校验）
     ucci.py            UCCI/UCI 引擎调用
-    settings.py        设置读写
   ui/chess_tab.py      页签界面
   i18n/                中英文文案
 tests/                 规则、识别、搜索、状态机、UCCI、UI 回归

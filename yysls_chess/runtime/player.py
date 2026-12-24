@@ -16,10 +16,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .eval import best_move
-from .rules import KING, RED, SQUARES, Position, piece_kind, piece_side
-from .search import MateSolution, solve_mate
-from .vision import (
+from ..core.eval import best_move
+from ..core.rules import KING, RED, SQUARES, Position, piece_kind, piece_side
+from ..core.search import MateSolution, solve_mate
+from ..core.vision import (
     COLOR_BLACK,
     COLOR_EMPTY,
     COLOR_RED,

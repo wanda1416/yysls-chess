@@ -8,7 +8,7 @@ import pytest
 
 from yysls_chess.core.eval import MATE
 from yysls_chess.core.rules import Position
-from yysls_chess.core.ucci import (
+from yysls_chess.runtime.ucci import (
     UcciEngine,
     UcciEngineError,
     from_ucci_move,
