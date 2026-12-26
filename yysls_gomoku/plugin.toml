@@ -1,0 +1,22 @@
+schema_version = 2
+id = "yysls_gomoku"
+name = "五子棋助手"
+summary = "燕云十六声五子棋自动对弈：识别棋盘并按棋型自动落子"
+version = "1.0.3"
+plugin_api = 2
+min_host_version = "0.16.3"
+tier = "public"
+required_features = []
+abi = "py3-none-any"
+requires = []
+environments = ["desktop"]
+i18n_dir = "i18n"
+
+[ui]
+theme_stylesheets = [".ui.gomoku_tab:gomoku_stylesheet"]
+
+[[ui.right_tabs]]
+id = "yysls_gomoku.tab"
+label = "五子棋助手"
+order = 45
+builder = ".ui.gomoku_tab:GomokuTab"
