@@ -1,0 +1,22 @@
+schema_version = 2
+id = "yysls_quiz"
+name = "答题助手"
+summary = "燕云十六声题库识别与自动答题辅助"
+version = "1.0.3"
+plugin_api = 2
+min_host_version = "0.16.3"
+tier = "public"
+required_features = []
+abi = "py3-none-any"
+requires = []
+environments = ["desktop"]
+i18n_dir = "i18n"
+
+[ui]
+theme_stylesheets = [".ui.quiz_tab:quiz_stylesheet"]
+
+[[ui.right_tabs]]
+id = "yysls_quiz.quiz"
+label = "答题助手"
+order = 40
+builder = ".ui.quiz_tab:QuizTab"
